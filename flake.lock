@@ -23,11 +23,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1794953787,
-        "narHash": "sha256-jBfXN58jrWDmApoBwTL16IR0zbGl5kPB7w7Tzm5SuwA=",
+        "lastModified": 1796125200,
+        "narHash": "sha256-221naM/NTx9wcR02uMkHPCPntdfwIKr2MLEjuN0tZ/g=",
         "ref": "master",
-        "rev": "683bd5be5d31f40256bf7eca77d0192aa72bbb06",
-        "revCount": 133,
+        "rev": "02496395a5e425804e8c22193efaf84564eeff9a",
+        "revCount": 135,
         "type": "git",
         "url": "https://github.com/dialohq/chlive"
       },

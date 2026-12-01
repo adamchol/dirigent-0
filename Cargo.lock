@@ -373,7 +373,7 @@ dependencies = [
 [[package]]
 name = "chlive-client"
 version = "0.1.0"
-source = "git+https://github.com/dialohq/chlive?branch=master#e746d70ea220403d7859d4055c978cb8a6bbd47a"
+source = "git+https://github.com/dialohq/chlive?branch=master#02496395a5e425804e8c22193efaf84564eeff9a"
 dependencies = [
  "chlive-protocol",
  "futures",
@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "chlive-protocol"
 version = "0.1.0"
-source = "git+https://github.com/dialohq/chlive?branch=master#e746d70ea220403d7859d4055c978cb8a6bbd47a"
+source = "git+https://github.com/dialohq/chlive?branch=master#02496395a5e425804e8c22193efaf84564eeff9a"
 dependencies = [
  "serde",
  "serde_json",
@@ -3746,7 +3746,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
