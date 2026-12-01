@@ -76,6 +76,10 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a player has to ask for its session once its call is open.
 const ASK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long ending a lease is tried again while Postgres is unavailable.
+const LEASE_END_RETRY: Duration = Duration::from_secs(3600);
+/// How long control waits for Postgres when it starts (riding out its restart), before it exits.
+const POSTGRES_AT_START: Duration = Duration::from_secs(60);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -216,7 +220,7 @@ struct Cli {
     #[arg(long, default_value_t = 600)]
     token_ttl: u64,
 
-    /// How long a web sign-in lasts unused, in days (each use starts it again).
+    /// How long a web sign-in lasts unused, in days (a use starts it again, at most once a day).
     #[arg(long, env = "DIRIGENT_SESSION_DAYS", default_value_t = 30)]
     session_days: u64,
 
@@ -334,7 +338,19 @@ async fn main() -> anyhow::Result<()> {
         AuthMode::Declared => None,
         AuthMode::Oidc => Some(auth::Oidc::start(&cli.oidc).await?),
     };
-    let store = Store::connect(postgres, Duration::from_secs(cli.grace)).await?;
+    // once started, control outlives Postgres being unavailable (its players keep their leases'
+    // calls, and chlive its keys); starting, it needs it
+    let started = tokio::time::Instant::now();
+    let store = loop {
+        match Store::connect(postgres, Duration::from_secs(cli.grace)).await {
+            Ok(store) => break store,
+            Err(e) if started.elapsed() < POSTGRES_AT_START => {
+                warn!("waiting for Postgres: {e:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => return Err(e.context("control can't start without Postgres")),
+        }
+    };
     let detached = store.detach_all().await?;
     let kube: Option<&'static Kube> = match &cli.kube_template {
         Some(template) => Some(Box::leak(Box::new(
@@ -493,6 +509,7 @@ fn router(control: &'static Control) -> Router {
             axum::routing::put(add_viewer).delete(remove_viewer),
         )
         .route("/auth", get(auth_mode))
+        .route("/health", get(health))
         .route("/me", get(me))
         .route("/about", get(about))
         .route(
@@ -1301,6 +1318,27 @@ async fn close_sign_in(
         .into_response())
 }
 
+/// Whether control has what it needs: 200 `{"postgres": "ok"}`, or 503 `{"postgres":
+/// "unavailable"}` (why is in control's log: this is unauthenticated). Not its readiness: without
+/// Postgres, control still keeps its players' leases and serves its keys.
+async fn health(State(control): State<&'static Control>) -> (StatusCode, Json<serde_json::Value>) {
+    let why = match tokio::time::timeout(ABOUT_TIMEOUT, control.store.version()).await {
+        Ok(Ok(_)) => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({ "postgres": "ok" })),
+            )
+        }
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => format!("no answer in {} seconds", ABOUT_TIMEOUT.as_secs()),
+    };
+    warn!("unhealthy: Postgres: {why}");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "postgres": "unavailable" })),
+    )
+}
+
 /// Control's public key, which its credentials are verified with.
 async fn jwks(State(control): State<&'static Control>) -> Json<serde_json::Value> {
     Json(control.auth.signer.jwks())
@@ -1502,7 +1540,11 @@ type Failed = (StatusCode, String);
 
 fn failed(what: &str, e: anyhow::Error) -> Failed {
     error!("{what}: {e:#}");
-    (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    let code = match leases::unavailable(&e) {
+        true => StatusCode::SERVICE_UNAVAILABLE,
+        false => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (code, format!("{e:#}"))
 }
 
 fn not_found() -> Failed {
@@ -2156,7 +2198,10 @@ impl Players for Lessor {
             }
             Err(e) => {
                 error!(session = %session, subject, "acquiring a lease: {e:#}");
-                return Err(Status::internal(format!("{e:#}")));
+                return Err(match leases::unavailable(&e) {
+                    true => Status::unavailable(format!("{e:#}")),
+                    false => Status::internal(format!("{e:#}")),
+                });
             }
         };
         info!(session = %session, subject, epoch, "lease held");
@@ -2423,17 +2468,36 @@ async fn hold(
         }
         attached.remove(&session);
     }
-    let r = match closed {
-        true => control.store.release(session, subject).await,
-        false => control.store.detach(session, subject).await,
-    };
-    match r {
-        Ok(()) if closed => info!(session = %session, subject, handoff, "lease given back"),
-        Ok(()) => info!(session = %session, subject, "player dropped; lease kept for now"),
-        Err(e) => {
-            error!(session = %session, subject, "ending a lease: {e:#}");
-            return;
+    // with Postgres unavailable, again until it's back (or for an hour), so that the lease of a
+    // player that dropped meanwhile still expires; under `attached`, as a player taking it again
+    // is, so that it isn't done after that
+    let mut wait = Duration::from_secs(1);
+    let end = tokio::time::Instant::now() + LEASE_END_RETRY;
+    loop {
+        let attached = control.attached.lock().await;
+        if attached.contains_key(&session) {
+            return; // a player has it again
         }
+        let r = match closed {
+            true => control.store.release(session, subject).await,
+            false => control.store.detach(session, subject).await,
+        };
+        drop(attached);
+        match r {
+            Ok(()) if closed => info!(session = %session, subject, handoff, "lease given back"),
+            Ok(()) => info!(session = %session, subject, "player dropped; lease kept for now"),
+            Err(e) if leases::unavailable(&e) && tokio::time::Instant::now() + wait < end => {
+                warn!(session = %session, subject, "ending a lease, again in {wait:?}: {e:#}");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            Err(e) => {
+                error!(session = %session, subject, "ending a lease: {e:#}");
+                return;
+            }
+        }
+        break;
     }
     // handed over, unless it was stopped meanwhile; or moving to another machine
     let again = detached.borrow().map_or(handoff, |d| d.again);
@@ -4070,6 +4134,26 @@ mod e2e {
             refresh(&cookie).await.unwrap().status(),
             reqwest::StatusCode::OK
         );
+
+        // pushed on (to an hour, the tests' sign-in) once half of it has gone, and not written
+        // otherwise
+        let row = || async {
+            let r = db
+                .query_one(
+                    "SELECT xmin::text, expires > now() + interval '50 minutes' \
+                     FROM dirigent.web_sessions WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+            (r.get::<_, String>(0), r.get::<_, bool>(1))
+        };
+        expire("now() + interval '10 minutes'").await;
+        refresh(&cookie).await.unwrap();
+        let (pushed, later) = row().await;
+        assert!(later);
+        refresh(&cookie).await.unwrap();
+        assert_eq!(row().await.0, pushed);
 
         // signed out, it's over
         let out = http
