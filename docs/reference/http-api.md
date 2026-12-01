@@ -6,7 +6,7 @@ The web serves one route of its own, unauthenticated: `GET /version`, `{"version
 
 ## Authentication
 
-Every route but `GET /auth` and `GET /.well-known/jwks.json` needs a caller:
+Every route but `GET /auth`, `GET /health` and `GET /.well-known/jwks.json` needs a caller:
 
 | Header | Accepted |
 |---|---|
@@ -18,7 +18,8 @@ short-lived control tokens from `POST /session/token`. The CLI sends Google ID t
 
 Common statuses: `401` no caller; `403` not the session's owner; `404` no such session (or not
 yours to read); `409` the session's state doesn't allow it; `422` a request it won't take; `501` the
-install lacks what it needs (no link key, no runner, no ClickHouse).
+install lacks what it needs (no link key, no runner, no ClickHouse); `503` Postgres is unavailable
+(the body says so; control keeps running and connects again).
 
 Inputs to sessions (messages, interrupts, renames, answers to secret requests) aren't in this API:
 they're rows written into the session's log through chlive. See [Events](events.md).
@@ -127,6 +128,7 @@ the Unix epoch. `secrets` are names: the session's own and its owner's.
 | `DELETE /session` | the cookie | Sign out. |
 | `POST /token` | declared auth only | `{"token"}`: a chlive token for the caller. |
 | `GET /.well-known/jwks.json` | unauthenticated | control's public keys. |
+| `GET /health` | unauthenticated | `200 {"postgres": "ok"}`, or `503 {"postgres": "unavailable"}` (why is in control's log). For monitoring; the chart doesn't make it control's readiness, as control keeps its players and serves its keys without Postgres. |
 
 Internal routes (`POST /system/builds/{id}` for build VMs, `POST /nix/paths` for players) and the
 players' gRPC service (port 8091: `Lease`, `Wait`, `Host`) are for dirigent's own parts.

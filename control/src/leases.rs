@@ -7,21 +7,58 @@
 //! with a lease is active; one without, idle. Control starts a player by reserving the lease for
 //! it ([`Store::reserve`]), which the player then takes as its own.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use dirigent_protocol::control::{Holder, Resources, Role, SessionInfo, SessionSpec, Settings};
-use tokio::sync::Mutex;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio_postgres::{Client, NoTls, Row};
-use tracing::error;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 pub struct Store {
-    /// One connection, in turns: transactions need it to themselves.
-    db: Mutex<Client>,
+    config: tokio_postgres::Config,
+    /// Where it is, for errors: `host:port`, without the credentials.
+    at: String,
+    /// One connection, in turns: transactions need it to themselves. Made again when it's lost,
+    /// on the next use.
+    db: Mutex<Conn>,
     /// How long a dropped player keeps its lease, in seconds.
     grace: f64,
 }
+
+#[derive(Default)]
+struct Conn {
+    client: Option<Client>,
+    /// Since the last failure to connect: no attempt before `retry`, with why.
+    down: Option<(Instant, Duration, String)>,
+}
+
+/// Postgres can't be reached (or the connection dropped): what callers get, as a 503.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Postgres is unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Whether `e` is Postgres being unavailable: control couldn't connect, or the connection
+/// dropped under a query.
+pub fn unavailable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.is::<Unavailable>()
+            || c.downcast_ref::<tokio_postgres::Error>()
+                .is_some_and(tokio_postgres::Error::is_closed)
+    })
+}
+
+/// How long connecting may take, and the most between attempts while it's down.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// What putting a session did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,21 +130,71 @@ pub enum Archive {
 }
 
 impl Store {
-    /// Connected to `url`; the process exits if the connection ends.
+    /// Connected to `url`. A connection lost later is made again on the next use; meanwhile
+    /// (and while it can't be) every use fails with [`Unavailable`].
     pub async fn connect(url: &str, grace: Duration) -> anyhow::Result<Self> {
-        let (db, conn) = tokio_postgres::connect(url, NoTls)
-            .await
-            .context("connecting to Postgres")?;
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                error!("the Postgres connection failed: {e}");
-            }
-            std::process::exit(1);
-        });
-        Ok(Store {
-            db: Mutex::new(db),
+        let mut config: tokio_postgres::Config =
+            url.parse().context("the Postgres URL doesn't parse")?;
+        config.connect_timeout(CONNECT_TIMEOUT);
+        let host = match config.get_hosts().first() {
+            Some(tokio_postgres::config::Host::Tcp(h)) => h.clone(),
+            #[cfg(unix)]
+            Some(tokio_postgres::config::Host::Unix(p)) => p.display().to_string(),
+            None => "localhost".into(),
+        };
+        let port = config.get_ports().first().copied().unwrap_or(5432);
+        let store = Store {
+            config,
+            at: format!("{host}:{port}"),
+            db: Default::default(),
             grace: grace.as_secs_f64(),
-        })
+        };
+        drop(store.db().await?);
+        Ok(store)
+    }
+
+    /// The connection, made again if it was lost (or never made); failing fast, with the last
+    /// reason, while attempts back off (1 s, doubling to 30 s).
+    async fn db(&self) -> anyhow::Result<MappedMutexGuard<'_, Client>> {
+        let mut link = self.db.lock().await;
+        if link.client.as_ref().is_some_and(Client::is_closed) {
+            link.client = None;
+        }
+        if link.client.is_none() {
+            let wait = match &link.down {
+                Some((retry, _, why)) if Instant::now() < *retry => {
+                    return Err(Unavailable(why.clone()).into())
+                }
+                Some((_, wait, _)) => (*wait * 2).min(RETRY_MAX),
+                None => Duration::from_secs(1),
+            };
+            match self.config.connect(NoTls).await {
+                Ok((client, conn)) => {
+                    let at = self.at.clone();
+                    tokio::spawn(async move {
+                        match conn.await {
+                            Ok(()) => warn!(at, "the Postgres connection closed"),
+                            Err(e) => error!(at, "lost the Postgres connection: {e}"),
+                        }
+                    });
+                    if link.down.take().is_some() {
+                        info!(at = self.at, "Postgres is back");
+                    }
+                    link.client = Some(client);
+                }
+                Err(e) => {
+                    let why = format!("connecting to {}: {:#}", self.at, anyhow::Error::from(e));
+                    if link.down.is_none() {
+                        error!("Postgres is unavailable: {why}");
+                    }
+                    link.down = Some((Instant::now() + wait, wait, why.clone()));
+                    return Err(Unavailable(why).into());
+                }
+            }
+        }
+        Ok(MutexGuard::map(link, |l| {
+            l.client.as_mut().expect("connected")
+        }))
     }
 
     /// The session `id`, made with `spec` and `owner` (a subject) if there's none, with
@@ -121,7 +208,7 @@ impl Store {
         viewers: &[String],
     ) -> anyhow::Result<Put> {
         let json = serde_json::to_value(spec)?;
-        let mut db = self.db.lock().await;
+        let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let made = tx
             .execute(
@@ -170,9 +257,8 @@ impl Store {
     /// The session `id`, if there's one `caller` (a subject) owns or views.
     pub async fn session(&self, id: Uuid, caller: &str) -> anyhow::Result<Option<SessionInfo>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(&format!("{SESSIONS} WHERE s.id = $2"), &[&caller, &id])
             .await?;
         rows.iter().map(session_info).next().transpose()
@@ -181,9 +267,8 @@ impl Store {
     /// The sessions `caller` owns or views.
     pub async fn sessions(&self, caller: &str) -> anyhow::Result<Vec<SessionInfo>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(&format!("{SESSIONS} ORDER BY s.id"), &[&caller])
             .await?;
         rows.iter().map(session_info).collect()
@@ -192,9 +277,8 @@ impl Store {
     /// `caller`'s role in the session `id`, if it has one (or there's no such session).
     pub async fn role(&self, id: Uuid, caller: &str) -> anyhow::Result<Option<Role>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT role FROM dirigent.session_access \
                  WHERE session_id = $1 AND subject = $2 AND role IN ('owner', 'viewer')",
@@ -206,9 +290,8 @@ impl Store {
 
     /// Let `viewer` read the session `id` (unless it has a role there already).
     pub async fn add_viewer(&self, id: Uuid, viewer: &str) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "INSERT INTO dirigent.session_access (session_id, subject, role) \
                  VALUES ($1, $2, 'viewer') ON CONFLICT DO NOTHING",
@@ -220,9 +303,8 @@ impl Store {
 
     /// `viewer` reads the session `id` no more.
     pub async fn remove_viewer(&self, id: Uuid, viewer: &str) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.session_access \
                  WHERE session_id = $1 AND subject = $2 AND role = 'viewer'",
@@ -241,7 +323,7 @@ impl Store {
         subject: &str,
         resume: Option<i64>,
     ) -> anyhow::Result<Acquire> {
-        let mut db = self.db.lock().await;
+        let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let Some(row) = tx
             .query_opt(
@@ -324,7 +406,7 @@ impl Store {
     /// Let `importer` write the conversation of the session `id`, `owner`'s, which no player has
     /// held yet (so no player takes it until [`Store::imported`]).
     pub async fn import(&self, id: Uuid, owner: &str, importer: &str) -> anyhow::Result<Import> {
-        let mut db = self.db.lock().await;
+        let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let Some(row) = tx
             .query_opt(
@@ -357,9 +439,8 @@ impl Store {
     /// cluster); none, if there's no such session.
     pub async fn placement(&self, id: Uuid) -> anyhow::Result<Option<(String, Option<String>)>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT o.subject, s.environment FROM dirigent.sessions s \
                  JOIN dirigent.session_access o ON o.session_id = s.id AND o.role = 'owner' \
@@ -375,9 +456,8 @@ impl Store {
     pub async fn amend(&self, id: Uuid, fields: impl serde::Serialize) -> anyhow::Result<bool> {
         let json = serde_json::to_value(fields)?;
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "UPDATE dirigent.sessions SET spec = spec || $2 WHERE id = $1",
                 &[&id, &json],
@@ -389,9 +469,8 @@ impl Store {
     /// The session `id`'s model, effort and provider, if there's such a session.
     pub async fn settings_of(&self, id: Uuid) -> anyhow::Result<Option<Settings>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt("SELECT spec FROM dirigent.sessions WHERE id = $1", &[&id])
             .await?;
         let Some(row) = row else { return Ok(None) };
@@ -401,9 +480,8 @@ impl Store {
 
     /// Place the session `id` on its owner's host `host` (none: the cluster), for its next start.
     pub async fn place(&self, id: Uuid, host: Option<&str>) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "UPDATE dirigent.sessions SET environment = $2 WHERE id = $1",
                 &[&id, &host],
@@ -414,9 +492,8 @@ impl Store {
 
     /// The session `id`'s importer is done: players may take it.
     pub async fn imported(&self, id: Uuid) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.session_access WHERE session_id = $1 AND role = 'importer'",
                 &[&id],
@@ -427,9 +504,8 @@ impl Store {
 
     /// `subject` gives its lease on `session` back.
     pub async fn release(&self, session: Uuid, subject: &str) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.session_access \
                  WHERE session_id = $1 AND subject = $2 AND role = 'player'",
@@ -441,9 +517,8 @@ impl Store {
 
     /// `subject` dropped: its lease on `session` expires after the grace period.
     pub async fn detach(&self, session: Uuid, subject: &str) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "UPDATE dirigent.session_access SET expires_at = now() + make_interval(secs => $3) \
                  WHERE session_id = $1 AND subject = $2 AND role = 'player' AND expires_at IS NULL",
@@ -457,9 +532,8 @@ impl Store {
     /// how many there were.
     pub async fn detach_all(&self) -> anyhow::Result<u64> {
         Ok(self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "UPDATE dirigent.session_access SET expires_at = now() + make_interval(secs => $1) \
                  WHERE role = 'player' AND expires_at IS NULL",
@@ -474,9 +548,8 @@ impl Store {
     /// are their controls' to sweep.)
     pub async fn sweep(&self, runner: &str) -> anyhow::Result<Vec<(Uuid, bool)>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "DELETE FROM dirigent.session_access WHERE role = 'player' AND expires_at < now() \
                  AND (spawned_by IS NULL OR spawned_by = $1 OR spawned_by LIKE 'host:%') \
@@ -496,7 +569,7 @@ impl Store {
         runner: &str,
         startup: Duration,
     ) -> anyhow::Result<Reserve> {
-        let mut db = self.db.lock().await;
+        let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let found = tx
             .query_opt(
@@ -551,9 +624,8 @@ impl Store {
     /// The machine `session`'s spec asks for, if it asks for one (and the session exists).
     pub async fn machine(&self, session: Uuid) -> anyhow::Result<Option<Resources>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT spec -> 'resources' FROM dirigent.sessions WHERE id = $1",
                 &[&session],
@@ -571,9 +643,8 @@ impl Store {
         within: Duration,
     ) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "SELECT DISTINCT a.subject, u.settings FROM dirigent.session_access a \
                  JOIN dirigent.sessions s ON s.id = a.session_id \
@@ -588,9 +659,8 @@ impl Store {
     /// The players holding leases (or away, within the grace period) that `runner` started.
     pub async fn players(&self, runner: &str) -> anyhow::Result<Vec<String>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "SELECT subject FROM dirigent.session_access \
                  WHERE role = 'player' AND spawned_by = $1",
@@ -603,9 +673,8 @@ impl Store {
     /// Delete the lease on `session`, whoever holds it; whether there was one.
     pub async fn drop_lease(&self, session: Uuid) -> anyhow::Result<bool> {
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.session_access WHERE session_id = $1 AND role = 'player'",
                 &[&session],
@@ -617,7 +686,7 @@ impl Store {
     /// Archive the session `id` (`on`), unless a player holds it, or unarchive it. An archived
     /// one keeps when it was archived, and has no lease: an expired one goes with archiving.
     pub async fn archive(&self, id: Uuid, on: bool) -> anyhow::Result<Archive> {
-        let mut db = self.db.lock().await;
+        let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let found = tx
             .query_opt(
@@ -662,7 +731,7 @@ impl Store {
     /// Delete the session `id`, archived: it's marked, and no one has access any more (chlive's
     /// grants go with the rows); [`Store::deleting`] lists it until [`Store::deleted`].
     pub async fn delete(&self, id: Uuid) -> anyhow::Result<Delete> {
-        let mut db = self.db.lock().await;
+        let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let found = tx
             .query_opt(
@@ -693,9 +762,8 @@ impl Store {
     /// more than `settled` ago.
     pub async fn deleting(&self, settled: Duration) -> anyhow::Result<Vec<(Uuid, bool)>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "SELECT id, deleting < now() - make_interval(secs => $1) FROM dirigent.sessions \
                  WHERE deleting IS NOT NULL ORDER BY deleting",
@@ -707,9 +775,8 @@ impl Store {
 
     /// The session `id`, being deleted, is gone: its row goes last (its secrets with it).
     pub async fn deleted(&self, id: Uuid) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.sessions WHERE id = $1 AND deleting IS NOT NULL",
                 &[&id],
@@ -727,7 +794,7 @@ impl Store {
         ttl: Duration,
     ) -> anyhow::Result<Uuid> {
         let id = Uuid::new_v4();
-        let db = self.db.lock().await;
+        let db = self.db().await?;
         db.execute(
             "DELETE FROM dirigent.web_sessions WHERE subject = $1 AND expires < now()",
             &[&subject],
@@ -751,13 +818,25 @@ impl Store {
         ttl: Duration,
     ) -> anyhow::Result<Option<String>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
+            // pushed on only once a day of it has gone (half of it, if that's less): the web
+            // asks for a token every few minutes per tab, and each row written is WAL (and
+            // with a stuck replication slot, WAL kept)
             .query_opt(
-                "UPDATE dirigent.web_sessions SET expires = now() + make_interval(secs => $3) \
-                 WHERE id = $1 AND secret = $2 AND expires > now() RETURNING subject",
-                &[&id, &sha256(secret), &ttl.as_secs_f64()],
+                "WITH s AS (SELECT subject FROM dirigent.web_sessions \
+                   WHERE id = $1 AND secret = $2 AND expires > now()), \
+                 pushed AS (UPDATE dirigent.web_sessions \
+                   SET expires = now() + make_interval(secs => $3) \
+                   WHERE id = $1 AND secret = $2 AND expires > now() \
+                   AND expires < now() + make_interval(secs => $3 - $4)) \
+                 SELECT subject FROM s",
+                &[
+                    &id,
+                    &sha256(secret),
+                    &ttl.as_secs_f64(),
+                    &(ttl / 2).min(Duration::from_secs(86400)).as_secs_f64(),
+                ],
             )
             .await?;
         Ok(row.map(|r| r.get(0)))
@@ -765,9 +844,8 @@ impl Store {
 
     /// The web sign-in `id` is over.
     pub async fn close_web_session(&self, id: Uuid) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute("DELETE FROM dirigent.web_sessions WHERE id = $1", &[&id])
             .await?;
         Ok(())
@@ -780,7 +858,7 @@ impl Store {
         subject: &str,
         installations: &[(i64, String)],
     ) -> anyhow::Result<()> {
-        let db = self.db.lock().await;
+        let db = self.db().await?;
         for (id, account) in installations {
             db.execute(
                 "INSERT INTO dirigent.github_installations (subject, installation_id, account) \
@@ -796,9 +874,8 @@ impl Store {
     /// The GitHub App installations `subject` may use: (id, account), by account.
     pub async fn github_installations(&self, subject: &str) -> anyhow::Result<Vec<(i64, String)>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "SELECT installation_id, account FROM dirigent.github_installations \
                  WHERE subject = $1 ORDER BY account",
@@ -811,9 +888,8 @@ impl Store {
     /// `subject` uses no GitHub App installations any more; whether they did.
     pub async fn unlink_github(&self, subject: &str) -> anyhow::Result<bool> {
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.github_installations WHERE subject = $1",
                 &[&subject],
@@ -825,9 +901,8 @@ impl Store {
     /// `subject`'s secret `name` for all their sessions, sealed, if they gave one.
     pub async fn user_secret(&self, subject: &str, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT value FROM dirigent.user_secrets WHERE subject = $1 AND name = $2",
                 &[&subject, &name],
@@ -839,9 +914,8 @@ impl Store {
     /// `subject`'s settings as kept, if they saved any.
     pub async fn settings(&self, subject: &str) -> anyhow::Result<Option<serde_json::Value>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT settings FROM dirigent.user_settings WHERE subject = $1",
                 &[&subject],
@@ -856,9 +930,8 @@ impl Store {
         subject: &str,
         settings: &serde_json::Value,
     ) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "INSERT INTO dirigent.user_settings (subject, settings) VALUES ($1, $2) \
                  ON CONFLICT (subject) DO UPDATE SET settings = excluded.settings, updated = now()",
@@ -871,9 +944,8 @@ impl Store {
     /// Postgres's version (`server_version`).
     pub async fn version(&self) -> anyhow::Result<String> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_one("SHOW server_version", &[])
             .await?;
         Ok(row.get(0))
@@ -882,9 +954,8 @@ impl Store {
     /// The players' system built (or being built) for `hash`, if one was.
     pub async fn player_system(&self, hash: &str) -> anyhow::Result<Option<PlayerSystem>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT state, build_id, store_path, error FROM dirigent.player_systems \
                  WHERE hash = $1",
@@ -902,9 +973,8 @@ impl Store {
     /// `hash`'s system is being built, as `build`, which reports with the token whose sha256 is
     /// `token` (what was there for it before is replaced).
     pub async fn build_system(&self, hash: &str, build: Uuid, token: &str) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "INSERT INTO dirigent.player_systems (hash, state, build_id, token) \
                  VALUES ($1, 'building', $2, $3) ON CONFLICT (hash) DO UPDATE SET \
@@ -930,9 +1000,8 @@ impl Store {
             Err(error) => ("failed", None, Some(error)),
         };
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "UPDATE dirigent.player_systems SET state = $3, store_path = $4, error = $5, \
                  updated = now() WHERE build_id = $1 AND token = $2 AND state = 'building'",
@@ -946,9 +1015,8 @@ impl Store {
     /// unless it's done already. Whether it was under way.
     pub async fn system_failed(&self, build: Uuid, why: &str) -> anyhow::Result<bool> {
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "UPDATE dirigent.player_systems SET state = 'failed', error = $2, \
                  updated = now() WHERE build_id = $1 AND state = 'building'",
@@ -960,9 +1028,8 @@ impl Store {
 
     /// `hash`'s system is broken: a session's VM didn't come up with it.
     pub async fn system_broken(&self, hash: &str, why: &str) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "UPDATE dirigent.player_systems SET state = 'broken', error = $2, \
                  updated = now() WHERE hash = $1 AND state = 'ready'",
@@ -976,9 +1043,8 @@ impl Store {
     pub async fn nix_added(&self, paths: &[(String, bool)]) -> anyhow::Result<()> {
         let (names, signed): (Vec<&str>, Vec<bool>) =
             paths.iter().map(|(p, s)| (p.as_str(), *s)).unzip();
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "INSERT INTO dirigent.nix_paths (path, signed) \
                  SELECT * FROM unnest($1::text[], $2::bool[]) ON CONFLICT (path) DO UPDATE \
@@ -993,9 +1059,8 @@ impl Store {
     /// writers missed fewer than 3 times; the most used first, 20000 at most.
     pub async fn unpromoted(&self, all: bool) -> anyhow::Result<Vec<(String, bool)>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "SELECT path, signed FROM dirigent.nix_paths \
                  WHERE promoted_in IS NULL AND (signed OR $1) AND missed < 3 \
@@ -1008,9 +1073,8 @@ impl Store {
 
     /// `paths` are in the shared store's generation `generation`.
     pub async fn promoted(&self, paths: &[String], generation: i64) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "UPDATE dirigent.nix_paths SET promoted_in = $2 WHERE path = ANY($1)",
                 &[&paths, &generation],
@@ -1021,9 +1085,8 @@ impl Store {
 
     /// A generation's writer couldn't get `paths`.
     pub async fn missed(&self, paths: &[String]) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "UPDATE dirigent.nix_paths SET missed = missed + 1 WHERE path = ANY($1)",
                 &[&paths],
@@ -1035,9 +1098,8 @@ impl Store {
     /// `subject`'s ChatGPT link, if they linked one.
     pub async fn link(&self, subject: &str) -> anyhow::Result<Option<Link>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT account, email, client_id, id_token, refresh_token, broken \
                  FROM dirigent.chatgpt_links WHERE subject = $1",
@@ -1056,9 +1118,8 @@ impl Store {
 
     /// `subject`'s link is this one now, whatever it was.
     pub async fn put_link(&self, subject: &str, link: &Link) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "INSERT INTO dirigent.chatgpt_links \
                  (subject, account, email, client_id, id_token, refresh_token, broken) \
@@ -1087,7 +1148,7 @@ impl Store {
         old: &[u8],
         new: Result<&[u8], &str>,
     ) -> anyhow::Result<bool> {
-        let db = self.db.lock().await;
+        let db = self.db().await?;
         let n = match new {
             Ok(new) => {
                 db.execute(
@@ -1112,9 +1173,8 @@ impl Store {
     /// Whether there was a link.
     pub async fn delete_link(&self, subject: &str) -> anyhow::Result<bool> {
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.chatgpt_links WHERE subject = $1",
                 &[&subject],
@@ -1130,9 +1190,8 @@ impl Store {
         provider: &str,
     ) -> anyhow::Result<Option<(Vec<u8>, String)>> {
         let row = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query_opt(
                 "SELECT key, hint FROM dirigent.api_keys WHERE subject = $1 AND provider = $2",
                 &[&subject, &provider],
@@ -1149,9 +1208,8 @@ impl Store {
         sealed: &[u8],
         hint: &str,
     ) -> anyhow::Result<()> {
-        self.db
-            .lock()
-            .await
+        self.db()
+            .await?
             .execute(
                 "INSERT INTO dirigent.api_keys (subject, provider, key, hint) \
                  VALUES ($1, $2, $3, $4) \
@@ -1165,9 +1223,8 @@ impl Store {
     /// Whether there was a key.
     pub async fn delete_api_key(&self, subject: &str, provider: &str) -> anyhow::Result<bool> {
         let n = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .execute(
                 "DELETE FROM dirigent.api_keys WHERE subject = $1 AND provider = $2",
                 &[&subject, &provider],
@@ -1183,7 +1240,7 @@ impl Store {
         name: &str,
         sealed: &[u8],
     ) -> anyhow::Result<()> {
-        let db = self.db.lock().await;
+        let db = self.db().await?;
         match scope {
             Scope::User(subject) => {
                 db.execute(
@@ -1208,7 +1265,7 @@ impl Store {
 
     /// Whether there was such a secret.
     pub async fn delete_secret(&self, scope: Scope<'_>, name: &str) -> anyhow::Result<bool> {
-        let db = self.db.lock().await;
+        let db = self.db().await?;
         let n = match scope {
             Scope::User(subject) => {
                 db.execute(
@@ -1230,7 +1287,7 @@ impl Store {
 
     /// The names of `scope`'s secrets, sorted.
     pub async fn secret_names(&self, scope: Scope<'_>) -> anyhow::Result<Vec<String>> {
-        let db = self.db.lock().await;
+        let db = self.db().await?;
         let rows = match scope {
             Scope::User(subject) => {
                 db.query(
@@ -1254,9 +1311,8 @@ impl Store {
     /// and its own, which win.
     pub async fn session_secrets(&self, session: Uuid) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
         let rows = self
-            .db
-            .lock()
-            .await
+            .db()
+            .await?
             .query(
                 "SELECT name, value, 0 AS own FROM dirigent.user_secrets WHERE subject = \
                    (SELECT subject FROM dirigent.session_access \
@@ -1368,4 +1424,32 @@ fn role(r: &str) -> Role {
 fn sha256(secret: &[u8]) -> Vec<u8> {
     use sha2::Digest;
     sha2::Sha256::digest(secret).to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn postgres_unreachable_is_said_so_and_is_unavailable() {
+        // a port nothing listens on
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("postgres://u:secret@127.0.0.1:{port}/dirigent");
+        let Err(e) = Store::connect(&url, Duration::from_secs(1)).await else {
+            panic!("connected to nothing");
+        };
+        assert!(unavailable(&e));
+        let said = format!("{e:#}");
+        assert!(
+            said.starts_with(&format!(
+                "Postgres is unavailable: connecting to 127.0.0.1:{port}: "
+            )) && said.contains("refused"),
+            "{said}"
+        );
+        assert!(!said.contains("secret"), "{said}");
+    }
 }
