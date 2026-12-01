@@ -2,6 +2,22 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.19 (2026-12-01)
+
+### Added
+- `postgres.parameters`: PostgreSQL parameters for the chart's Postgres, over the chart's own.
+- Control's `GET /health`: `503` while Postgres is unavailable, for monitoring.
+
+### Changed
+- The chart's Postgres invalidates a replication slot that holds more than a quarter of its volume in WAL (`max_slot_wal_keep_size`), so a stuck or gone chlive can no longer fill it and take control down. chlive then makes its slot again and reloads the grants.
+- The chart's Postgres no longer forces a WAL switch every 5 minutes (CloudNativePG's `archive_timeout`, as the chart archives nowhere): each was a whole 16MB segment however little was written, about 1GB of WAL a day for a few small writes.
+- A web sign-in's expiry is pushed on at most once a day rather than with every token, about every 9 minutes for each open tab.
+
+### Fixed
+- Control no longer exits when its Postgres connection drops: it connects again on the next use (backing off to 30 s), and meanwhile answers `503` "Postgres is unavailable", with why. Running players keep their leases, and chlive control's keys. Starting, it waits a minute for Postgres before it exits saying so.
+- chlive's replication slot follows the WAL written outside the grants: it moved only on commits to the published tables, so Postgres kept everything else until the volume filled. chlive now also warns when its slot falls far behind, and makes it again when it's invalidated or gone (chlive `0249639`).
+- The players, the CLI and the web reconnect to chlive with growing, jittered waits when it refuses their credential, instead of every half second.
+
 ## 0.1.18 (2026-11-19)
 
 ### Fixed
