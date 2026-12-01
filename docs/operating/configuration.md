@@ -52,6 +52,15 @@ chlive's roles (chlive reads two tables through logical replication).
 | `postgres.storage` | `10Gi` |
 | `postgres.storageClass` | `""` (the cluster's default) |
 | `postgres.image` | `""` (CloudNativePG's PostgreSQL 17 image) |
+| `postgres.parameters` | `{}`: PostgreSQL parameters, over the chart's |
+
+The chart's parameters, which `postgres.parameters` overrides key by key:
+
+| Parameter | Chart's value | Why |
+|---|---|---|
+| `wal_level`, `max_replication_slots`, `max_wal_senders` | `logical`, `10`, `10` | chlive's logical replication of the grants |
+| `max_slot_wal_keep_size` | a quarter of `postgres.storage` (`2GB` if unreadable) | A replication slot that stops advancing is invalidated instead of filling the volume. chlive then has to make its slot again and reload the grants whole; until then it has them as they were. `-1`: no limit. |
+| `archive_timeout` | `0` | CloudNativePG forces a WAL switch every 5 minutes by default, each a whole 16MB segment however little was written. The chart sets up no backups; with your own WAL archiving, set the interval you need. |
 
 ## clickhouse
 

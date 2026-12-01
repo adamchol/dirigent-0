@@ -19,11 +19,25 @@ spec:
       database: dirigent
       owner: dirigent
   postgresql:
+    {{- /* The defaults, under `postgres.parameters` (which wins):
+    - chlive follows the grants by logical replication (wal_level, slots, senders);
+    - a slot is invalidated once it holds a quarter of the volume (`max_slot_wal_keep_size`), so
+      one that stops advancing can't fill the volume (2GB when the size can't be read);
+    - no forced WAL switches (CloudNativePG's `archive_timeout` is 5min): the chart archives
+      nowhere, and each switch costs a whole 16MB segment, which a slot then keeps. */}}
+    {{- $size := toString .Values.postgres.storage }}
+    {{- $n := regexReplaceAll "^([0-9]+)(Mi|Gi|Ti|M|G|T)$" $size "${1}" }}
+    {{- $unit := regexReplaceAll "^([0-9]+)(Mi|Gi|Ti|M|G|T)$" $size "${2}" }}
+    {{- $mb := dict "Mi" 1 "M" 1 "Gi" 1024 "G" 1000 "Ti" 1048576 "T" 1000000 }}
+    {{- $keep := "2GB" }}
+    {{- if and (ne $n $size) (hasKey $mb $unit) }}
+    {{- $keep = printf "%dMB" (div (mul (atoi $n) (get $mb $unit)) 4) }}
+    {{- end }}
+    {{- $defaults := dict "wal_level" "logical" "max_replication_slots" "10" "max_wal_senders" "10" "max_slot_wal_keep_size" $keep "archive_timeout" "0" }}
     parameters:
-      # chlive follows the grants by logical replication
-      wal_level: logical
-      max_replication_slots: "10"
-      max_wal_senders: "10"
+      {{- range $k, $v := merge (deepCopy (.Values.postgres.parameters | default dict)) $defaults }}
+      {{ $k }}: {{ toString $v | quote }}
+      {{- end }}
   managed:
     roles:
       - name: dirigent_control
