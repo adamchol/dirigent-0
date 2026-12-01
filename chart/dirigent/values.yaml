@@ -59,6 +59,20 @@ postgres:
   storageClass: ""
   # CloudNativePG's PostgreSQL 17 image when empty
   image: ""
+  # PostgreSQL's parameters, over the chart's (any of which one set here replaces):
+  #   wal_level: logical, max_replication_slots: "10", max_wal_senders: "10" (chlive's
+  #     logical replication of the grants: keep wal_level logical);
+  #   max_slot_wal_keep_size: a quarter of `storage` (2GB if it isn't a whole number of
+  #     M/Mi/G/Gi/T/Ti): the most WAL a replication slot may hold. A slot that stops advancing
+  #     (chlive stuck, or gone without its slot) is then invalidated rather than filling the
+  #     volume and taking control down with it. "-1" keeps WAL for slots without limit.
+  #     An invalidated slot can't be resumed: chlive must drop it and make it again, reloading
+  #     the grants (session_access, insert_kinds) whole, as at its first start. Until it has,
+  #     its grants are as they were when its slot stopped.
+  #   archive_timeout: "0": no WAL switch forced every 5 minutes (CloudNativePG's default),
+  #     each of which costs a whole 16MB segment however little was written. The chart sets up
+  #     no backups; with your own WAL archiving, set the RPO you want here.
+  parameters: {}
 
 # Yours, required: its HTTP(S) interface. The admin runs the migrations and makes the users
 # dirigent needs (chlive's, and the ingestion's), with passwords the chart generates.
