@@ -829,7 +829,7 @@ impl Store {
                  pushed AS (UPDATE dirigent.web_sessions \
                    SET expires = now() + make_interval(secs => $3) \
                    WHERE id = $1 AND secret = $2 AND expires > now() \
-                   AND expires < now() + make_interval(secs => $3 - $4)) \
+                   AND expires < now() + make_interval(secs => $3::double precision - $4::double precision)) \
                  SELECT subject FROM s",
                 &[
                     &id,
