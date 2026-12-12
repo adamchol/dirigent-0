@@ -9,6 +9,7 @@ mod history;
 mod hook;
 #[cfg(test)]
 mod logs;
+mod memory;
 mod mirror;
 mod nixstore;
 mod process;
@@ -348,14 +349,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .prefix("scratch-")
             .tempdir_in(state.canonicalize()?)?;
         let scratch: &'static Path = Box::leak(scratch_dir.path().to_path_buf().into_boxed_path());
+        let memory = if matches!(spec.part, Part::Coder) {
+            let events = session.memory().await?;
+            match memory::Memory::open(&state, events).await {
+                Ok(m) => Some(Arc::new(m)),
+                Err(e) => {
+                    warn!("session memory unavailable: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let (system, tools): (&'static str, Registry) = match spec.part {
             // after the workspace is made: its AGENTS.md is part of the prompt
             Part::Coder => (
                 Box::leak(
                     format!(
-                        "{}\nScratch ($DIRIGENT_SCRATCH): {}\n",
+                        "{}\nScratch ($DIRIGENT_SCRATCH): {}\n{}",
                         build_system_prompt(workdir, environment),
-                        scratch.display()
+                        scratch.display(),
+                        memory
+                            .as_ref()
+                            .map(|m| format!(
+                                "Session memory ($DIRIGENT_MEMORY): {}\n",
+                                m.path.display()
+                            ))
+                            .unwrap_or_default()
                     )
                     .into_boxed_str(),
                 ),
@@ -380,6 +400,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             checkpoints,
             mirror,
             scratch: Some(scratch),
+            memory,
             secrets: Secrets::new(lease.tokens()),
         };
         info!(

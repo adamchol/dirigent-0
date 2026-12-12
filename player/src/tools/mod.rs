@@ -82,6 +82,7 @@ pub struct ReadRecord {
 pub struct ToolCtx {
     pub workdir: &'static Path,
     pub scratch: Option<&'static Path>,
+    pub memory: Option<&'static Path>,
     /// The session's secrets, for the environment of the processes tools start.
     pub secrets: Secrets,
     reads: Mutex<HashMap<PathBuf, ReadRecord>>,
@@ -93,6 +94,7 @@ impl ToolCtx {
         ToolCtx {
             workdir,
             scratch: None,
+            memory: None,
             secrets,
             reads: Mutex::new(HashMap::new()),
         }
@@ -110,6 +112,7 @@ impl ToolCtx {
             canonicalize_prefix(&normalized).map_err(|e| format!("Cannot resolve {path}: {e}"))?;
         if !resolved.starts_with(self.workdir)
             && !self.scratch.is_some_and(|p| resolved.starts_with(p))
+            && !self.memory.is_some_and(|p| resolved.starts_with(p))
         {
             return Err(format!(
                 "Path is outside the working directory {}: {path}",

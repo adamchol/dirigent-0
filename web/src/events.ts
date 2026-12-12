@@ -22,13 +22,13 @@ export interface EventRow {
 export const LOG_QUERY =
   "select session_id, offset, partition, ts, id, author, kind, data " +
   "from session_events where session_id = {session:UUID} " +
-  "and kind not in ('model_delta', 'files_changed') and offset >= {from:UInt64} order by offset";
+  "and kind not in ('model_delta', 'files_changed', 'memory_changed') and offset >= {from:UInt64} order by offset";
 
 /** The log's rows from `from` to before `to`: earlier turns, which never change. */
 export const EARLIER_QUERY =
   "select session_id, offset, partition, ts, id, author, kind, data " +
   "from session_events where session_id = {session:UUID} " +
-  "and kind not in ('model_delta', 'files_changed') and offset >= {from:UInt64} and offset < {to:UInt64} order by offset";
+  "and kind not in ('model_delta', 'files_changed', 'memory_changed') and offset >= {from:UInt64} and offset < {to:UInt64} order by offset";
 
 /** Where the session's turns ended: the chat's pages of the log start after them. */
 export const TURN_ENDS_QUERY =

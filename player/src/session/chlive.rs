@@ -54,6 +54,20 @@ struct Write {
 }
 
 impl ChliveSession {
+    pub async fn memory(&self) -> anyhow::Result<Vec<Event>> {
+        let rows = self
+            .client
+            .query(dirigent_protocol::rows::MEMORY_QUERY)
+            .param("session", &self.id)
+            .complete()
+            .fetch::<EventRow>()
+            .await
+            .context("reading session memory")?;
+        rows.iter()
+            .map(|row| row.event().context("decoding session memory"))
+            .collect()
+    }
+
     /// `id` is the session's UUID, held as the `epoch`th player; `chlive_url` its WebSocket
     /// (`ws://…/live`), where the player is who its lease's `tokens` say.
     pub fn new(
@@ -216,7 +230,10 @@ impl Session for ChliveSession {
             return id;
         }
         // the log the loop follows leaves the workspace out: those never come back
-        if !matches!(event, Event::FilesChanged { .. }) {
+        if !matches!(
+            event,
+            Event::FilesChanged { .. } | Event::MemoryChanged { .. }
+        ) {
             self.own.insert(id.clone());
         }
         let (done, wait) = oneshot::channel();
@@ -382,6 +399,7 @@ mod e2e {
             checkpoints: Some(checkpoints),
             mirror: None,
             scratch: None,
+            memory: None,
             secrets: Secrets::new(lease.tokens()),
         };
         let mirror = state.path().join("sync");

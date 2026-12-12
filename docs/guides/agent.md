@@ -20,7 +20,14 @@ A coder's system prompt is fixed for its player's life. It has:
    its user, and what the host's owner wrote about it.
 3. **The project's instructions**: `AGENTS.md` and `CLAUDE.md` at the workspace's root, if present,
    as they were when the player started.
-4. **The working directory**.
+4. **The working directory** and two separate directories, also available to Bash:
+   - `$DIRIGENT_SCRATCH` is disposable. It survives turns and compaction, not player replacement.
+     Its files are never synced or checkpointed. Normal exit removes it; a crash can leave unused files.
+   - `$DIRIGENT_MEMORY` holds session notes. The player mirrors changes after mutating tools as
+     `memory_changed` bundles and restores them on handover, independently of workspace sync.
+     As with sync, this needs git. The first 12 KiB of `MEMORY.md` supply background context on
+     startup and after compaction. Topic files are read on demand. Anyone with log access can read
+     past contents, even after deletion. Never put secrets in notes.
 
 So to tell sessions on a repository how to build, test or behave, put it in the repository's
 `AGENTS.md` (or `CLAUDE.md`).
@@ -28,7 +35,7 @@ So to tell sessions on a repository how to build, test or behave, put it in the 
 ## Tools
 
 A coder has six tools, with the names, parameters and messages of Claude Code's, so models trained on
-those use them well. Every path must be absolute and inside the workspace (symlinks included).
+those use them well. File tools require absolute paths inside the workspace, scratch or memory (symlinks included).
 
 | Tool | Does | Limits |
 |---|---|---|

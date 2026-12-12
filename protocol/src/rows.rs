@@ -14,7 +14,10 @@ pub const EVENTS: &str = "session_events";
 /// dialect; `session` is the session id).
 pub const LOG_QUERY: &str = "select session_id, offset, partition, ts, id, author, kind, data \
      from session_events where session_id = {session:UUID} \
-     and kind not in ('model_delta', 'files_changed') order by offset";
+     and kind not in ('model_delta', 'files_changed', 'memory_changed') order by offset";
+pub const MEMORY_QUERY: &str = "select session_id, offset, partition, ts, id, author, kind, \
+     data from session_events where session_id = {session:UUID} and kind = 'memory_changed' \
+     order by offset";
 /// A session's workspace: its `files_changed` rows, in order.
 pub const FILES_QUERY: &str = "select session_id, offset, partition, ts, id, author, kind, \
      data from session_events where session_id = {session:UUID} and kind = 'files_changed' \

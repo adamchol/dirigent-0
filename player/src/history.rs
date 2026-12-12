@@ -157,6 +157,7 @@ impl Entry {
             | Event::CompactionFailed { .. }
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
+            | Event::MemoryChanged { .. }
             | Event::SecretAnswered { .. }
             | Event::SecretsChanged { .. }
             | Event::ModelChanged { .. } => None,

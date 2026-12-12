@@ -239,6 +239,15 @@ pub enum Event {
         parts: u32,
         bundle: String,
     },
+    /// Session notes, in the same bundle format as FilesChanged but an independent history.
+    MemoryChanged {
+        commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        part: u32,
+        parts: u32,
+        bundle: String,
+    },
     /// From a session's owner, into a dirigent's log: their answer to its `request_secret` call
     /// `call`, for the secret `name` of the session `session`, which they `provided` (to control,
     /// never into the log) or declined. An input, as a session update is.
@@ -292,6 +301,7 @@ impl Event {
         "turn_ended",
         "titled",
         "files_changed",
+        "memory_changed",
         "secret_answered",
         "secrets_changed",
         "imported",
@@ -381,6 +391,7 @@ mod tests {
             | Event::TurnEnded { .. }
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
+            | Event::MemoryChanged { .. }
             | Event::SecretAnswered { .. }
             | Event::SecretsChanged { .. }
             | Event::Imported { .. }
@@ -465,6 +476,13 @@ mod tests {
                 hold: false,
             },
             Event::FilesChanged {
+                commit: s(),
+                parent: None,
+                part: 0,
+                parts: 1,
+                bundle: s(),
+            },
+            Event::MemoryChanged {
                 commit: s(),
                 parent: None,
                 part: 0,
