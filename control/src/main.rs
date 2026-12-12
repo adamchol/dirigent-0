@@ -5,6 +5,7 @@
 //! player for it (`runner`); stopping one, it tells the player to detach. A player it started
 //! that's lost without giving the lease back is started again once the lease expires.
 
+mod attachments;
 mod auth;
 mod bootstrap;
 mod brave;
@@ -541,6 +542,13 @@ fn router(control: &'static Control) -> Router {
         .route("/system", get(get_system))
         .route("/system/builds/{id}", post(system_built))
         .route("/nix/paths", post(nix_paths))
+        .route("/sessions/{id}/attachments", post(attachments::user_upload))
+        .route(
+            "/sessions/{id}/attachments/{hash}",
+            get(attachments::user_get),
+        )
+        .route("/attachments", post(attachments::player_upload))
+        .route("/attachments/{hash}", get(attachments::player_get))
         .route("/search", post(brave::search))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/machines", get(get_machines))

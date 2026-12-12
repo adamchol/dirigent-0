@@ -198,6 +198,19 @@ spec:
               value: "{{ if .Values.clickhouse.secure }}https{{ else }}http{{ end }}://{{ .Values.clickhouse.host }}:{{ .Values.clickhouse.port }}"
             - name: DIRIGENT_CLICKHOUSE_PASSWORD
               valueFrom: { secretKeyRef: { name: dirigent-clickhouse, key: dirigent_control } }
+            {{- $s3 := .Values.checkpoints.s3 }}
+            {{- $garage := .Values.checkpoints.garage.enabled }}
+            {{- $secret := ternary "dirigent-garage" $s3.existingSecret $garage }}
+            - name: DIRIGENT_ATTACHMENTS_ENDPOINT
+              value: {{ ternary "http://dirigent-garage:3900" (printf "%s://%s" (ternary "https" "http" $s3.tls) $s3.endpoint) $garage | quote }}
+            - name: DIRIGENT_ATTACHMENTS_BUCKET
+              value: {{ $s3.bucket | quote }}
+            - name: DIRIGENT_ATTACHMENTS_REGION
+              value: {{ $s3.region | default "us-east-1" | quote }}
+            - name: DIRIGENT_ATTACHMENTS_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: accessKey } }
+            - name: DIRIGENT_ATTACHMENTS_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: {{ $secret | quote }}, key: secretKey } }
             - name: DIRIGENT_KOPIA_TOKEN_SECRET
               value: dirigent-kopia
             - name: DIRIGENT_KOPIA_STATE

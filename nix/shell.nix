@@ -167,6 +167,11 @@ in
         S3_REGION = "dnvr://garage/region";
         S3_ACCESS_KEY = "dnvr://garage/accessKey";
         S3_SECRET_KEY = "dnvr://garage/secretKey";
+        DIRIGENT_ATTACHMENTS_ENDPOINT = "dnvr://garage/endpoint";
+        DIRIGENT_ATTACHMENTS_REGION = "dnvr://garage/region";
+        DIRIGENT_ATTACHMENTS_BUCKET = "dnvr://garage/bucket.dirigent-workspaces";
+        DIRIGENT_ATTACHMENTS_ACCESS_KEY = "dnvr://garage/accessKey";
+        DIRIGENT_ATTACHMENTS_SECRET_KEY = "dnvr://garage/secretKey";
         NIX_BUCKET = "dnvr://garage/bucket.dirigent-nix";
       };
       command = ''
