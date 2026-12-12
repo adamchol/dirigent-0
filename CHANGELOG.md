@@ -2,6 +2,12 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.22 (2026-12-12)
+
+### Fixed
+- `ShareFile` and `ViewImage` accept an empty unused path or attachment ID. `ShareFile` checks all sources before uploading a batch.
+- E2E now reports failures in either stack suite. Kubernetes CI fetches the VM disk alongside other image builds, cluster setup and test compilation.
+
 ## 0.1.21 (2026-12-12)
 
 ### Added
