@@ -420,10 +420,10 @@ in
       text = ''
         ${stackEnv}
         cd "$DNVR_ROOT"
-        # control's tests run them
-        cargo build -q -p dirigent-player -p dirigent-cli
-        DIRIGENT_E2E=1 cargo test -p dirigent-control e2e "$@"
-        DIRIGENT_E2E=1 exec cargo test -p dirigent-player e2e "$@"
+        # Match CI's package set so Cargo reuses the already built binaries and features.
+        cargo build -q -p dirigent-control -p dirigent-player -p dirigent-cli || exit 1
+        # One dependency graph. Run both suites even on failure, but never mask the first exit code.
+        DIRIGENT_E2E=1 exec cargo test --no-fail-fast -p dirigent-control -p dirigent-player e2e "$@"
       '';
     };
   };

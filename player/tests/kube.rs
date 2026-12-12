@@ -524,13 +524,42 @@ async fn a_vm_boots_into_the_clusters_system_and_shares_what_it_added() {
         out.contains(&format!("on {session}")),
         "no session's unit: {out}"
     );
-    // stopped, its player tells what it added; control has it in the generation it writes next
-    // (a minute apart at most, its rounds every 30 s)
+    // A generation already in flight can miss this session's report. On the single-node
+    // k3s cluster the local-path PVC is here: wait for the marker in the generation
+    // control actually gives VMs, not just for an arbitrary later writer to start.
     stop_and_clear(&stack, &session).await;
-    tokio::time::sleep(Duration::from_secs(120)).await;
-    let writing = last_generation("writing the shared Nix store's generation");
-    assert!(writing > first, "no generation of what it added");
-    let next = generation_within(writing - 1, Duration::from_secs(600)).await;
+    let pv = kubectl(&[
+        "get",
+        "pvc/dirigent-nix-store",
+        "-o",
+        "jsonpath={.spec.volumeName}",
+    ]);
+    let root = kubectl(&[
+        "get",
+        "pv",
+        &pv,
+        "-o",
+        "jsonpath={.spec.hostPath.path}{.spec.local.path}",
+    ]);
+    let root = std::path::Path::new(&root);
+    assert!(root.is_absolute(), "expected a local-path volume for {pv}");
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let mut after = first;
+    let next = loop {
+        let n = generation_within(after, deadline.saturating_duration_since(Instant::now())).await;
+        let store = root.join(format!("gen-{n}/nix/store"));
+        if std::fs::read_dir(&store).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(&format!("-{mark}"))
+        }) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "no generation with {mark}");
+        after = n;
+    };
 
     let session = put_session(&stack, serde_json::json!({ "start": true })).await;
     say(
