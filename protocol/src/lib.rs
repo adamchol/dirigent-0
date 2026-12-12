@@ -8,6 +8,7 @@ pub mod rows;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub mod attachment;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -154,6 +155,8 @@ pub enum Event {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<attachment::Attachment>,
     },
     /// From a user: stop the turn `turn`, the one they saw running.
     UserInterrupt { turn: String },
@@ -308,6 +311,18 @@ impl Event {
         "model_changed",
     ];
 
+    pub fn as_message(&self) -> Self {
+        let attachments = match self {
+            Self::UserMessage { attachments, .. } => attachments.clone(),
+            _ => vec![],
+        };
+        Self::UserMessage {
+            text: self.input().expect("an input"),
+            via: None,
+            attachments,
+        }
+    }
+
     /// An input's text, as the model reads it: a user's message, a session update, or an answer
     /// to a secret's request; `None` for anything else.
     pub fn input(&self) -> Option<String> {
@@ -428,6 +443,7 @@ mod tests {
             },
             Event::UserMessage {
                 text: s(),
+                attachments: vec![],
                 via: None,
             },
             Event::UserInterrupt { turn: s() },

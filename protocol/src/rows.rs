@@ -124,6 +124,7 @@ mod tests {
         vec![
             Event::UserMessage {
                 text: "hi".into(),
+                attachments: vec![],
                 via: None,
             },
             Event::PlayerAttached {
@@ -257,6 +258,7 @@ mod tests {
             "e1".into(),
             &Event::UserMessage {
                 text: "a".into(),
+                attachments: vec![],
                 via: None,
             },
         );

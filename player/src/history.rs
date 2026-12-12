@@ -494,6 +494,7 @@ mod tests {
     fn user(text: &str) -> Event {
         Event::UserMessage {
             text: text.into(),
+            attachments: vec![],
             via: None,
         }
     }

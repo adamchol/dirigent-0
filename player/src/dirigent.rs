@@ -157,6 +157,7 @@ impl Director {
     fn message(&self, text: &str) -> Event {
         Event::UserMessage {
             text: text.to_string(),
+            attachments: vec![],
             via: Some(self.me.clone()),
         }
     }
@@ -1068,6 +1069,7 @@ mod tests {
     fn a_log_condenses_to_its_turns() {
         let msg = |t: &str| Event::UserMessage {
             text: t.into(),
+            attachments: vec![],
             via: None,
         };
         let reply = |t: &str, stop| Event::AssistantMessage {

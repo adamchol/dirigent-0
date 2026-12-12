@@ -473,6 +473,7 @@ mod e2e {
         async fn say(&self, text: &str) {
             self.send(Event::UserMessage {
                 text: text.into(),
+                attachments: vec![],
                 via: None,
             })
             .await;
@@ -775,6 +776,7 @@ mod e2e {
             new_id(),
             &Event::UserMessage {
                 text: "x".into(),
+                attachments: vec![],
                 via: None,
             },
         );
@@ -805,6 +807,7 @@ mod e2e {
         };
         let say = |text: &str| Event::UserMessage {
             text: text.into(),
+            attachments: vec![],
             via: None,
         };
         insert(&owner, say("hi")).await.unwrap();
@@ -985,6 +988,7 @@ mod e2e {
             task.event().unwrap(),
             Event::UserMessage {
                 text: "hi".into(),
+                attachments: vec![],
                 via: Some(dirigent.clone())
             }
         );
