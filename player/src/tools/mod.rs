@@ -12,6 +12,7 @@ pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod read;
+pub mod search;
 pub mod write;
 
 use std::collections::HashMap;
@@ -211,6 +212,20 @@ impl Registry {
             Arc::new(glob::Glob),
             Arc::new(grep::Grep),
         ])
+    }
+
+    pub fn coder(
+        control: &str,
+        tokens: tokio::sync::watch::Receiver<dirigent_protocol::control::pb::Tokens>,
+    ) -> anyhow::Result<Self> {
+        let mut registry = Self::default_set();
+        let enabled = tokens.borrow().web_search;
+        if enabled {
+            let search = search::WebSearch::new(control, tokens)?;
+            registry.specs.push(search.spec());
+            registry.tools.push(Arc::new(search));
+        }
+        Ok(registry)
     }
 
     pub fn specs(&self) -> &[ToolSpec] {

@@ -7,6 +7,14 @@ The chart renders no Secrets: control makes its own at start ([Operations](opera
 and the ones you provide are named below. One install per namespace: everything is named
 `dirigent-*`.
 
+## search
+
+To enable `WebSearch` for all coder sessions, set `search.brave.existingSecret` to the name of a
+Secret in the release namespace containing a Brave Search API subscription token under `apiKey`
+(override with `search.brave.key`). Empty by default. Only control reads the token. Restart control
+after rotating it. Players discover the tool at startup. Queries go to Brave, use the install's
+quota and are recorded with results in the session; don't include secrets or private code.
+
 ## images
 
 The chart's own images: `<registry>/dirigent-<name>:<tag>`, for `control`, `web`, `tools` (its Jobs

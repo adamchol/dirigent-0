@@ -379,7 +379,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                     )
                     .into_boxed_str(),
                 ),
-                Registry::default_set(),
+                Registry::coder(&cli.control_http, lease.tokens())?,
             ),
             Part::Dirigent => {
                 let director = Arc::new(Director::new(

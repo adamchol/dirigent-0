@@ -7,6 +7,7 @@
 
 mod auth;
 mod bootstrap;
+mod brave;
 mod chatgpt;
 mod github;
 mod hosts;
@@ -255,6 +256,7 @@ enum AuthMode {
 
 struct Control {
     store: Store,
+    brave: Option<brave::Brave>,
     auth: Auth,
     /// The ChatGPT plans linked, which sessions may run on; none without a link key.
     chatgpt: Option<ChatGpt>,
@@ -290,6 +292,7 @@ struct Control {
 }
 
 struct Attached {
+    subject: String,
     /// Which connection, so that one a player left for a new one doesn't end the lease when it
     /// drops.
     conn: u64,
@@ -463,6 +466,7 @@ fn control(
 ) -> &'static Control {
     Box::leak(Box::new(Control {
         store,
+        brave: brave::Brave::configured(),
         auth,
         chatgpt,
         keys,
@@ -537,6 +541,7 @@ fn router(control: &'static Control) -> Router {
         .route("/system", get(get_system))
         .route("/system/builds/{id}", post(system_built))
         .route("/nix/paths", post(nix_paths))
+        .route("/search", post(brave::search))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/machines", get(get_machines))
         .route("/environments", get(get_environments))
@@ -952,12 +957,10 @@ struct NixPaths {
     paths: Vec<nixstore::Added>,
 }
 
-/// A player tells what its VM added to the shared Nix store (with its token, chlive's).
-async fn nix_paths(
-    State(control): State<&'static Control>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<NixPaths>,
-) -> Result<StatusCode, Failed> {
+fn authenticated_player(
+    control: &Control,
+    headers: &axum::http::HeaderMap,
+) -> Result<String, Failed> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -972,6 +975,16 @@ async fn nix_paths(
     if !claims.sub.starts_with("player:") {
         return Err((StatusCode::FORBIDDEN, "only players tell this".into()));
     }
+    Ok(claims.sub)
+}
+
+/// A player tells what its VM added to the shared Nix store (with its token, chlive's).
+async fn nix_paths(
+    State(control): State<&'static Control>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<NixPaths>,
+) -> Result<StatusCode, Failed> {
+    authenticated_player(control, &headers)?;
     let paths: Vec<(String, bool)> = body
         .paths
         .into_iter()
@@ -2206,7 +2219,14 @@ impl Players for Lessor {
         };
         info!(session = %session, subject, epoch, "lease held");
         let (detach, detached) = watch::channel(None);
-        attached.insert(session, Attached { conn, detach });
+        attached.insert(
+            session,
+            Attached {
+                conn,
+                detach,
+                subject: subject.clone(),
+            },
+        );
         drop(attached);
         let (tx, rx) = mpsc::channel(4);
         let held = Held {
@@ -2282,6 +2302,7 @@ async fn tokens(control: &Control, held: &Held, rejected: bool) -> pb::Tokens {
     }
     pb::Tokens {
         player: signer.sign(subject, &[CHLIVE], None),
+        web_search: control.brave.is_some() && !held.delegate,
         owner: held
             .delegate
             .then(|| signer.sign(owner, &[CHLIVE, CONTROL], Some(subject))),
