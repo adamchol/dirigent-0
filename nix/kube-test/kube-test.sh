@@ -3,13 +3,14 @@
 # images loaded straight into k3s, and the chart with values.yaml (mock players).
 #   kube-test up        start k3s (in the background; its log in .dnvr/k3s/k3s.log); with the
 #                       chart installed, restart what doesn't come back by itself
+#   kube-test prepare   up + prerequisites only (CI); follow with install --prepared
 #   kube-test install [helm args…]
 #                       install KubeVirt (with virtiofs for volumes, for the shared Nix store),
 #                       CloudNativePG and the stand-ins, load the images, and install (or
 #                       upgrade) the chart, with values.yaml and the args (e.g. `-f more.yaml`)
 #   kube-test load      build and load the images again; control and the web restart, and the
 #                       warm VMs go (the tags stay the same)
-#   kube-test e2e [--scenario default|system|all] [test name…]
+#   kube-test e2e [--parallel-machine] [--scenario default|system|all] [test name…]
 #                       the cluster's tests (player/tests/kube.rs), each scenario's chart in
 #                       turn (default: values.yaml; system: and system.yaml), each test on its
 #                       own and on past failures; everything to .dnvr/k3s/runs/<time>/<scenario>:
@@ -103,7 +104,8 @@ chart() {
   nix build "$root#chart" --out-link "$dir/roots/chart" --print-out-paths
 }
 
-install() {
+# Independent of the release images: CI runs this while they're in transit.
+prepare() {
   local m="$dir/manifests"
   mkdir -p "$m" "$dir/roots"
   [ -s "$m/kubevirt-operator.yaml" ] || curl -fsSL -m 120 -o "$m/kubevirt-operator.yaml" \
@@ -113,11 +115,13 @@ install() {
   [ -s "$m/cnpg.yaml" ] || curl -fsSL -m 120 -o "$m/cnpg.yaml" \
     "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$cnpg/cnpg-$cnpg.yaml"
   kubectl apply -f "$m/kubevirt-operator.yaml" >/dev/null
+  kubectl apply --server-side -f "$m/cnpg.yaml" >/dev/null
+  kubectl create namespace dirigent --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n dirigent apply -f "$root/nix/kube-test/stand-ins.yaml" >/dev/null
   # its webhook checks the KubeVirt resource, and isn't served until the operator is up (after
   # k3s starts again too)
   kubectl -n kubevirt wait deploy/virt-operator --for=condition=Available --timeout=300s >/dev/null
   timeout 120 bash -c "until kubectl apply -f '$m/kubevirt-cr.yaml' >/dev/null; do sleep 5; done"
-  kubectl apply --server-side -f "$m/cnpg.yaml" >/dev/null
   kubectl -n kubevirt wait kubevirt/kubevirt --for=condition=Available --timeout=600s
   # one of each of KubeVirt's pods on the one node: the second ones' requests leave too little
   # memory for a VM of 2 GiB
@@ -126,13 +130,19 @@ install() {
     >/dev/null
   kubectl -n kubevirt scale deploy/virt-operator --replicas=1 >/dev/null
   kubectl -n cnpg-system wait deploy/cnpg-controller-manager --for=condition=Available --timeout=300s
-  kubectl create namespace dirigent --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  kubectl -n dirigent apply -f "$root/nix/kube-test/stand-ins.yaml" >/dev/null
   kubectl -n dirigent wait deploy/clickhouse deploy/redpanda --for=condition=Available --timeout=300s
   # dev-container mode makes any topic a client asks for, and Connect's own topics, made that way
   # before Connect makes them, aren't compacted: Connect won't start
   kubectl -n dirigent exec deploy/redpanda -- rpk cluster config set auto_create_topics_enabled false \
     >/dev/null
+}
+
+install() {
+  if [ "${1:-}" = --prepared ]; then
+    shift
+  else
+    prepare
+  fi
   load
   local was=false
   installed && was=true
@@ -171,6 +181,18 @@ collect() {
   done
 }
 
+run_test() {
+  local name=$1 out=$2 t=$3 start=$SECONDS status=ok sessions
+  say "$name: $t"
+  (cd "$root" && DIRIGENT_KUBE_E2E=1 CHLIVE_URL=ws://127.0.0.1:18080/live \
+    DIRIGENT_CONTROL_HTTP=http://127.0.0.1:18090 \
+    timeout 1800 cargo test -q -p dirigent-player --test kube -- --exact "$t" --nocapture) \
+    >"$out/tests/$t.log" 2>&1 || status=FAILED
+  sessions=$(grep -o 'session [0-9a-f-]*' "$out/tests/$t.log" | cut -d' ' -f2 | tr '\n' ' ' || true)
+  printf '%-7s %5ss  %s  %s\n' "$status" "$((SECONDS - start))" "$t" "$sessions" >>"$out/summary.txt"
+  [ "$status" = ok ]
+}
+
 # One scenario's run into $2: the chart with its values, each test on its own, then what
 # happened.
 scenario() {
@@ -206,22 +228,26 @@ scenario() {
   local chlive=$!
   timeout 60 bash -c 'until curl -fs -o /dev/null http://127.0.0.1:18090/auth; do sleep 1; done'
 
-  local tests failed=0 t status took
-  tests=$(cd "$root" && cargo test -q -p dirigent-player --test kube -- --list 2>/dev/null |
-    sed -n 's/: test$//p')
+  local tests failed=0 t machine=a_session_on_a_machine_of_its_own_gets_a_vm_that_size pid=
+  tests=$(cd "$root" && cargo test -q -p dirigent-player --test kube -- --list |
+    sed -n 's/: test$//p') || failed=1
   [ $# -gt 0 ] && tests=$(printf '%s\n' "$tests" | grep -Fx -f <(printf '%s\n' "$@") || true)
+  if [ -z "$tests" ]; then
+    echo 'No kube tests selected' >>"$out/summary.txt"
+    failed=1
+  fi
+  # Only the custom-sized VM cannot consume the sole warm player. Overlap it
+  # with handover, not two tests competing for the same warm VM.
+  if [ "$parallel_machine" = true ] && grep -Fxq "$machine" <<<"$tests"; then
+    run_test "$name" "$out" "$machine" &
+    pid=$!
+  fi
   for t in $tests; do
-    say "$name: $t"
-    start=$SECONDS
-    status=ok
-    (cd "$root" && DIRIGENT_KUBE_E2E=1 CHLIVE_URL=ws://127.0.0.1:18080/live \
-      DIRIGENT_CONTROL_HTTP=http://127.0.0.1:18090 \
-      timeout 1800 cargo test -q -p dirigent-player --test kube -- --exact "$t" --nocapture) \
-      >"$out/tests/$t.log" 2>&1 || { status=FAILED; failed=1; }
-    took=$((SECONDS - start))
-    printf '%-7s %5ss  %s  %s\n' "$status" "$took" "$t" \
-      "$(grep -o 'session [0-9a-f-]*' "$out/tests/$t.log" | cut -d' ' -f2 | tr '\n' ' ')" \
-      >>"$out/summary.txt"
+    if [ -n "$pid" ] && [ "$t" = "$machine" ]; then
+      wait "$pid" || failed=1
+    else
+      run_test "$name" "$out" "$t" || failed=1
+    fi
   done
 
   kill "$collector" "$control" "$chlive" 2>/dev/null || true
@@ -255,7 +281,11 @@ gather() {
 }
 
 e2e() {
-  local which=all
+  local which=all parallel_machine=false
+  if [ "${1:-}" = --parallel-machine ]; then
+    parallel_machine=true
+    shift
+  fi
   if [ "${1:-}" = --scenario ]; then
     which=$2
     shift 2
@@ -353,6 +383,7 @@ down() {
 
 case "${1:-}" in
   up) up ;;
+  prepare) up; prepare ;;
   install) shift; install "$@" ;;
   load) load ;;
   e2e) shift; e2e "$@" ;;

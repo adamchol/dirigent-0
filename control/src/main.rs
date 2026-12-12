@@ -2999,7 +2999,8 @@ mod e2e {
             grpc: grpc_addr,
         };
         let runner = runner(&ctl);
-        // deleting, with the stack's ClickHouse (the `e2e` script's), events settled at once
+        // All test controls prune the same database. Allow the deletion test's late
+        // insert to arrive before another control can remove the session.
         let pruner: Option<&'static Pruner> = Pruner::new(&PruneArgs {
             clickhouse_url: std::env::var("DIRIGENT_CLICKHOUSE_URL").ok(),
             clickhouse_user: "dirigent_control".into(),
@@ -3009,7 +3010,7 @@ mod e2e {
             kopia_state: None,
         })
         .map(|mut p| {
-            p.settled = Duration::ZERO;
+            p.settled = Duration::from_secs(5);
             &*Box::leak(Box::new(p))
         });
         let control = control(

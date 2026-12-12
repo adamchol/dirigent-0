@@ -19,6 +19,10 @@ permissions:
 
 env:
   BUILD_STORE: ssh-ng://eu.nixbuild.net
+  # CI needs line numbers for panics, not full debug info or incremental rebuilds.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   kube:
@@ -27,13 +31,17 @@ jobs:
     environment: e2e
     timeout-minutes: 150
     steps:
-      # the images (the player's VM's is 5 GB) are loaded into k3s too: room for both
-      - name: Free disk
+      # Recent runs used ~33 GiB including the images loaded into k3s. Don't spend
+      # minutes uninstalling SDKs on a runner that already has ample room.
+      - name: Check disk
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache /usr/share/swift
-          sudo docker system prune -af >/dev/null
           df -h /
+          if (( $(df -BG --output=avail / | awk 'NR==2 {print int($1)}') < 55 )); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+              /opt/hostedtoolcache /usr/share/swift
+            sudo docker system prune -af >/dev/null
+            df -h /
+          fi
       - name: Check KVM
         run: test -c /dev/kvm
       - uses: actions/checkout@v6
@@ -51,17 +59,6 @@ jobs:
           settings: |
             substituters = https://cache.nixos.org/ https://openmig.cachix.org https://dirigent.cachix.org
             trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= openmig.cachix.org-1:Aq6s2uCRbfkN/M9U2czjzjjWrOZVopfe1rv5+1cxLpo= dirigent.cachix.org-1:9st/693o4bC8VbqMDHIoYcYn6Mp4PR/zLNCJ7YSI+GQ=
-      # built in nixbuild.net's store, which keeps what they need; only the images (their layers)
-      # and the chart copied here, where kube-test's own `nix build` then finds them
-      - name: Build the images
-        run: |
-          installables=(.#chart .#{control,web,tools,player-vm,player}-image)
-          nix build --store "$BUILD_STORE" --eval-store auto --builders "" --max-jobs 2 \
-            --no-link --print-build-logs "${installables[@]}"
-          mapfile -t paths < <(nix build --store "$BUILD_STORE" --eval-store auto --builders "" --no-link \
-            --print-out-paths "${installables[@]}")
-          nix copy --from "$BUILD_STORE" --no-check-sigs "${paths[@]}"
-          df -h /
       # with what it's built from pushed to the dirigent cache (all but cache.nixos.org's: chlive,
       # ClickHouse, Redpanda, …), which the next run, nixbuild.net and your machines substitute
       - uses: cachix/cachix-action@v16
@@ -73,10 +70,38 @@ jobs:
         run: |
           # shellcheck disable=SC2016 # expanded in the dev shell
           nix develop --profile "$RUNNER_TEMP/shell" -c bash -c 'dirname "$(command -v cargo)"' >>"$GITHUB_PATH"
-          cachix push dirigent "$RUNNER_TEMP/shell"
       - uses: Swatinem/rust-cache@v2
-      - name: Build the tests
-        run: nix develop -c cargo test -q -p dirigent-player --test kube --no-run
+      - name: Fetch VM, build images, provision cluster and compile tests in parallel
+        run: |
+          # Copy the usually unchanged VM as soon as it's ready, without waiting for Rust or web.
+          fetch() {
+            local output=$RUNNER_TEMP/$1
+            shift
+            nix build --store "$BUILD_STORE" --eval-store auto --builders "" --max-jobs 2 \
+              --no-link --print-build-logs --print-out-paths "$@" >"$output"
+            mapfile -t paths <"$output"
+            test "${#paths[@]}" = "$#"
+            time nix copy --from "$BUILD_STORE" --substitute-on-destination --no-check-sigs "${paths[@]}"
+          }
+          fetch vm .#player-vm-image &
+          vm=$!
+          fetch images .#chart .#{control,web,tools,player}-image &
+          images=$!
+          cachix push dirigent "$RUNNER_TEMP/shell" &
+          cache=$!
+          # Only k3s needs root. Run the existing wrapper without opening Nix as root
+          # while the runner still owns the store. Enter the dev shell just once.
+          # shellcheck disable=SC2016
+          nix develop -c bash -ec '
+            sudo bash -c "export PATH=\"\$1\" DNVR_ROOT=\"\$2\"; exec kube-test prepare" bash "$PATH" "$DNVR_ROOT" &
+            cluster=$!
+            cargo test -q -p dirigent-player --test kube --no-run
+            wait "$cluster"
+          '
+          wait "$vm"
+          wait "$images"
+          wait "$cache"
+          df -h /
       # as root (k3s): the store (single-user, the runner's until now) becomes root's, and the
       # runner's home and environment are kept, so the tests built above are the ones run (from a
       # file: the runner's sudo, sudo-rs, keeps no environment, and its `env`, uutils', can't exec
@@ -87,7 +112,7 @@ jobs:
           export -p >"$RUNNER_TEMP/env.sh"
           # shellcheck disable=SC2016 # expanded by root's bash
           sudo bash -c '. "$1" && export CARGO_HOME="$HOME/.cargo" &&
-            nix develop -c bash -c "kube-test up && kube-test install && kube-test e2e"' \
+            nix develop -c bash -c "kube-test install --prepared && kube-test e2e --parallel-machine"' \
             bash "$RUNNER_TEMP/env.sh"
       - name: Free memory and the runner's files
         if: always()
@@ -137,24 +162,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: nix develop -c cargo build -q -p dirigent-control -p dirigent-player -p dirigent-cli --all-targets
-      # the stack in tmux (dnvr up wants a terminal), with dnvr's tmux runner (the shell's default
-      # is Rex's terminal, which CI hasn't; its own tmux server, so TMUX is unset for its attach,
-      # by the shell: the runner's `env`, uutils', can't exec nix); the tests once control answers
-      # and chlive ingests. The shell entered once first: its hook writes .dnvr's files, which two
-      # shells entered at once race for.
+      # Start tmux inside the same shell as the readiness checks: concurrent
+      # shell hooks race to write .dnvr's files. dnvr attaches to its own server.
       - name: Start the stack
         run: |
-          nix develop -c true
-          tmux new-session -d -s up -x 200 -y 50 \
-            "unset TMUX; nix develop -c dnvr up --runner tmux 2>&1 | tee $RUNNER_TEMP/up.log"
           # shellcheck disable=SC2016 # expanded in the dev shell
-          nix develop -c timeout 900 bash -c '
+          nix develop -c timeout 900 bash -ec '
+            tmux new-session -d -s up -x 200 -y 50 \
+              "unset TMUX; dnvr up --runner tmux 2>&1 | tee $RUNNER_TEMP/up.log"
             until [ -n "$(dnvr-state get chlive.url 2>/dev/null)" ] &&
               [ "$(dnvr-state get connectors.ready 2>/dev/null)" = 1 ] &&
               curl -fs -o /dev/null "$(dnvr-state get control.url 2>/dev/null)/auth"; do
-              sleep 5
-            done'
-          nix develop -c dnvr ps
+              sleep 2
+            done
+            dnvr ps'
       - name: Test
         run: nix develop -c timeout 3600 dnvr e2e
       - name: Stack logs
