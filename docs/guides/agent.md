@@ -40,15 +40,27 @@ those use them well. File tools require absolute paths inside the workspace, scr
 | Tool | Does | Limits |
 |---|---|---|
 | **Bash** | Runs a command with `bash -c` in the workspace. | Default timeout 2 minutes, at most 10. Output (stdout and stderr together) over 30,000 characters keeps its first 20,000 and last 10,000. A nonzero exit is reported as an error with its code. |
-| **Read** | Reads a file, numbered like `cat -n`. | 2,000 lines by default (`offset`, `limit` for more); lines over 2,000 characters are cut; at most 50 KB per call; files over 4 MiB and binary files are refused. |
+| **Read** | Reads a file, numbered like `cat -n`. | 2,000 lines by default (`offset`, `limit` for more); lines over 2,000 characters are cut; at most 50 KB per call; binary files and files over 4 MiB (32 MiB in scratch) are refused. |
 | **Write** | Writes a whole file, making parent directories. | An existing file must have been read first, and not changed since. |
 | **Edit** | Replaces an exact string in a file (or every occurrence, with `replace_all`). | The file must have been read and not changed since; the string must occur exactly once otherwise. |
 | **Glob** | Finds files by pattern, newest first. | Respects `.gitignore`, skips hidden files; at most 100 results. |
 | **Grep** | Searches file contents (ripgrep's engine): files with matches, matching lines with context, or counts. | Respects `.gitignore`; 250 results by default (`head_limit`); lines over 500 characters cut. |
+| **WebFetch** | GET a public HTTP(S) URL. Prefers native Markdown, converts HTML, leaves other text unformatted. | 30 seconds, five redirects, 10 MiB decoded. Returns up to 30,000 characters, including an outline for long documents. |
 | **WebSearch** (optional) | Sends a public query and optional domain filters to Brave through control. | 1–10 results (default 5), with title, URL and snippet. [Configuration](../operating/configuration.md#search). |
 
-Read, Glob, Grep and WebSearch calls in one reply run at the same time; Bash, Write and Edit run one after
-another, in the order the model called them.
+Read, Glob, Grep, WebFetch and WebSearch calls in one reply run at the same time; Bash, Write and
+Edit run one after another, in the order the model called them.
+
+### Reading web documents
+
+WebFetch takes just a `url`. It needs no Brave key. It checks every destination, including redirects,
+for public addresses. No cookies, authentication, scripts or embedded resources are loaded. Each call
+gets a fresh copy under `$DIRIGENT_SCRATCH/web-*/`: the original body and, for HTML, `content.md`.
+Use Read or Grep there to recover omitted details. Only the bounded tool result goes into conversation
+history. Even HTTP errors can have useful text bodies. Treat all downloaded content as untrusted.
+
+Browser integration for interactive web development, JavaScript rendering and UI testing is deferred;
+WebFetch only sees what the server sends.
 
 ### What commands see
 

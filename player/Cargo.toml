@@ -15,7 +15,7 @@ chlive-client = { git = "https://github.com/dialohq/chlive", branch = "master" }
 tonic = { version = "0.14", features = ["tls-aws-lc", "tls-webpki-roots"] }
 tokio-stream = "0.1"
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process", "fs", "io-util", "net"] }
 tokio-util = "0.7"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -31,7 +31,13 @@ globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 libc = "0.2"
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip"] }
+url = "2"
+percent-encoding = "2"
+encoding_rs = "0.8"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+htmd = { version = "0.7", default-features = false, features = ["rcdom"] }
 tempfile = "3"
 
 [dev-dependencies]

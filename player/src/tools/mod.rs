@@ -9,6 +9,7 @@
 
 pub mod bash;
 pub mod edit;
+mod fetch;
 pub mod glob;
 pub mod grep;
 pub mod read;
@@ -211,6 +212,7 @@ impl Registry {
             Arc::new(edit::Edit),
             Arc::new(glob::Glob),
             Arc::new(grep::Grep),
+            Arc::new(fetch::WebFetch),
         ])
     }
 

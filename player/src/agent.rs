@@ -1441,7 +1441,10 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].system.as_deref(), Some("sys"));
         let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["Bash", "Read", "Write", "Edit", "Glob", "Grep"]);
+        assert_eq!(
+            names,
+            vec!["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch"]
+        );
     }
 
     impl Harness {
