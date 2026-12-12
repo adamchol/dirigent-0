@@ -7,6 +7,10 @@ The chart renders no Secrets: control makes its own at start ([Operations](opera
 and the ones you provide are named below. One install per namespace: everything is named
 `dirigent-*`.
 
+## Session attachments
+
+Control uses the checkpoint S3 endpoint and bucket under the separate `attachments/<session>/sha256/` prefix. `checkpoints.s3.region` defaults to `us-east-1`. Allow control to list, read, write and delete that prefix. Don't expire it with a lifecycle rule: permanent session deletion prunes it, including uploads whose message never arrived. Back up these objects along with the event log. Allow 10 MiB uploads through the web ingress and 100 MiB through any proxy used by connected players.
+
 ## search
 
 To enable `WebSearch` for all coder sessions, set `search.brave.existingSecret` to the name of a
