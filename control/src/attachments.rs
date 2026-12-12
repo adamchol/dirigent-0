@@ -178,7 +178,7 @@ pub async fn user_get(
     Caller(who): Caller,
     Path((id, hash)): Path<(Uuid, String)>,
 ) -> Result<Response, Failed> {
-    crate::get_session(State(c), Caller(who), Path(id)).await?.0;
+    let _ = crate::get_session(State(c), Caller(who), Path(id)).await?;
     download(c, id, hash, false).await
 }
 pub async fn player_get(
@@ -195,7 +195,7 @@ mod tests {
     async fn scoped_objects_and_cleanup() {
         let s = Storage {
             objects: Box::new(object_store::memory::InMemory::new()),
-            uploads: tokio::sync::Semaphore::new(1 + 1),
+            uploads: tokio::sync::Semaphore::new(SLOTS as usize),
         };
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
@@ -213,7 +213,7 @@ mod tests {
         assert!(put(a, true).await.is_err());
         let f = put(a, false).await.unwrap().0;
         assert!(s.objects.head(&key(b, &f.sha256).unwrap()).await.is_err());
-        put(b, false).await.unwrap().0;
+        let _ = put(b, false).await.unwrap();
         s.forget(a).await.unwrap();
         assert!(s.objects.head(&key(a, &f.sha256).unwrap()).await.is_err());
         assert!(s.objects.head(&key(b, &f.sha256).unwrap()).await.is_ok());
