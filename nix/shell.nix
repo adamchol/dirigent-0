@@ -167,7 +167,7 @@ in
         S3_REGION = "dnvr://garage/region";
         S3_ACCESS_KEY = "dnvr://garage/accessKey";
         S3_SECRET_KEY = "dnvr://garage/secretKey";
-        DIRIGENT_ATTACHMENTS_ENDPOINT = "dnvr://garage/endpoint";
+        # The local Garage preset can supply a bare host:port.
         DIRIGENT_ATTACHMENTS_REGION = "dnvr://garage/region";
         DIRIGENT_ATTACHMENTS_BUCKET = "dnvr://garage/bucket.dirigent-workspaces";
         DIRIGENT_ATTACHMENTS_ACCESS_KEY = "dnvr://garage/accessKey";
@@ -176,6 +176,7 @@ in
       };
       command = ''
         cd "$DNVR_ROOT"
+        export DIRIGENT_ATTACHMENTS_ENDPOINT="http://''${S3#http://}"
         port=54330
         dnvr-state set url "http://127.0.0.1:$port"
         grpc=54331

@@ -102,9 +102,10 @@ export function useUploads(closed: boolean) {
 }
 
 export function Gallery({ files }: { files?: Attachment[] }) {
-  if (!files?.length) return null;
+  if (!Array.isArray(files) || !files.length) return null;
   return <div className="grid w-full min-w-0 gap-2 [grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr))]">
-    {files.map((file, i) => <Card key={`${file.sha256}-${i}`} file={file} />)}
+    {files.slice(0, 8).map((file, i) => file && /^[0-9a-f]{64}$/.test(file.sha256) && typeof file.name === "string" &&
+      typeof file.size === "number" && (file.caption == null || typeof file.caption === "string") && <Card key={`${file.sha256}-${i}`} file={file} />)}
   </div>;
 }
 
@@ -128,11 +129,11 @@ function Card({ file }: { file: Attachment }) {
     const controller = new AbortController();
     let object: string | undefined;
     setFailed(false);
-    fetch(url, { headers: authHeaders(who), signal: controller.signal }).then(async res => {
+    fetch(`${url}?thumbnail=true`, { headers: authHeaders(who), signal: controller.signal }).then(async res => {
       if (!res.ok) throw new Error();
       const blob = await res.blob();
       if (controller.signal.aborted) return;
-      object = URL.createObjectURL(blob.slice(0, blob.size, file.media_type));
+      object = URL.createObjectURL(blob.slice(0, blob.size, "image/png"));
       setSrc(object);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => { controller.abort(); if (object) URL.revokeObjectURL(object); setSrc(undefined); };
@@ -162,6 +163,20 @@ function Card({ file }: { file: Attachment }) {
 }
 
 function Viewer({ src, file, close, download }: { src: string; file: Attachment; close: () => void; download: () => void }) {
+  const { id, who } = useContext(AttachmentSession)!;
+  const [original, setOriginal] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let object: string | undefined;
+    fetch(`${endpoint(id)}/${file.sha256}`, { headers: authHeaders(who), signal: controller.signal }).then(async res => {
+      if (!res.ok) throw new Error();
+      const blob = await res.blob();
+      if (controller.signal.aborted) return;
+      object = URL.createObjectURL(blob.slice(0, blob.size, file.media_type));
+      setOriginal(object);
+    }).catch(() => { if (!controller.signal.aborted) toast.error("Original unavailable; showing preview"); });
+    return () => { controller.abort(); if (object) URL.revokeObjectURL(object); };
+  }, [id, file.sha256, file.media_type, who.user, who.token]);
   const dialog = useRef<HTMLDialogElement>(null);
   const [zoom, setZoom] = useState(1);
   useEffect(() => { dialog.current?.showModal(); }, []);
@@ -176,7 +191,7 @@ function Viewer({ src, file, close, download }: { src: string; file: Attachment;
     <div className="h-[calc(100%-3rem)] cursor-grab overflow-auto" onPointerDown={e => { if (e.pointerType === "mouse") e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={e => {
       if (e.pointerType === "mouse" && e.buttons === 1) e.currentTarget.scrollBy(-e.movementX, -e.movementY);
     }}>
-      <img src={src} alt={file.name} draggable={false} className="max-w-none object-contain" style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%` }} />
+      <img src={original ?? src} alt={file.name} draggable={false} className="max-w-none object-contain" style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%` }} />
     </div>
   </dialog>;
 }

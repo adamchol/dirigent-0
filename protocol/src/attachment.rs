@@ -76,6 +76,17 @@ fn decode(bytes: &[u8]) -> Option<(ImageFormat, image::DynamicImage)> {
     Some((f, img))
 }
 
+/// A disposable chat preview. Never pass through uploaded bytes as active web content.
+pub fn thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (_, mut img) = decode(bytes)?;
+    if img.width().max(img.height()) > 800 {
+        img = img.thumbnail(800, 800);
+    }
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
 pub fn describe(name: String, bytes: &[u8]) -> Attachment {
     let image = decode(bytes);
     Attachment {

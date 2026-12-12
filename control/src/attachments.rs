@@ -21,7 +21,10 @@ const SLOTS: u32 = 2;
 impl Storage {
     pub fn configured() -> Option<Self> {
         let var = std::env::var;
-        let endpoint = var("DIRIGENT_ATTACHMENTS_ENDPOINT").ok()?;
+        let mut endpoint = var("DIRIGENT_ATTACHMENTS_ENDPOINT").ok()?;
+        if !endpoint.contains("://") {
+            endpoint = format!("https://{endpoint}");
+        }
         let s3 = AmazonS3Builder::new()
             .with_allow_http(endpoint.starts_with("http://"))
             .with_endpoint(endpoint)
@@ -92,6 +95,8 @@ async fn player(c: &Control, h: &HeaderMap) -> Result<Uuid, Failed> {
 #[derive(serde::Deserialize)]
 pub struct Upload {
     name: String,
+    #[serde(default)]
+    inspect: bool,
 }
 async fn upload(
     store: &Storage,
@@ -147,7 +152,8 @@ pub async fn player_upload(
 ) -> Result<Json<Attachment>, Failed> {
     let s = storage(c)?;
     let _slot = s.uploads.acquire().await.unwrap();
-    upload(s, player(c, &h).await?, input, body, false).await
+    let inspect = input.inspect;
+    upload(s, player(c, &h).await?, input, body, inspect).await
 }
 async fn download(c: &Control, id: Uuid, hash: String, image: bool) -> Result<Response, Failed> {
     let object = storage(c)?
@@ -173,13 +179,43 @@ async fn download(c: &Control, id: Uuid, hash: String, image: bool) -> Result<Re
     )
         .into_response())
 }
+#[derive(serde::Deserialize)]
+pub struct Preview {
+    #[serde(default)]
+    thumbnail: bool,
+}
+
 pub async fn user_get(
     State(c): State<&'static Control>,
     Caller(who): Caller,
     Path((id, hash)): Path<(Uuid, String)>,
+    Query(preview): Query<Preview>,
 ) -> Result<Response, Failed> {
     let _ = crate::get_session(State(c), Caller(who), Path(id)).await?;
-    download(c, id, hash, false).await
+    if !preview.thumbnail {
+        return download(c, id, hash, false).await;
+    }
+    let slot = storage(c)?.uploads.acquire().await.unwrap();
+    let original = download(c, id, hash, true).await?;
+    let data = to_bytes(original.into_body(), IMAGE_LIMIT)
+        .await
+        .map_err(|_| unavailable())?;
+    let png = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        attachment::thumbnail(&data)
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(not_found)?;
+    Ok((
+        [
+            ("content-type", "image/png"),
+            ("cache-control", "private, no-store"),
+            ("x-content-type-options", "nosniff"),
+        ],
+        png,
+    )
+        .into_response())
 }
 pub async fn player_get(
     State(c): State<&'static Control>,
@@ -205,6 +241,7 @@ mod tests {
                 id,
                 Upload {
                     name: "test.pdf".into(),
+                    inspect: false,
                 },
                 Body::from("pdf"),
                 image,

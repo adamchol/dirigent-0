@@ -136,6 +136,9 @@ impl Client {
         let hash = attachment::digest(&bytes);
         let mut url = url::Url::parse(&self.url)?;
         url.query_pairs_mut().append_pair("name", name);
+        if inspect {
+            url.query_pairs_mut().append_pair("inspect", "true");
+        }
         let result = self
             .http
             .post(url)
@@ -362,6 +365,78 @@ mod tests {
     use super::*;
     use crate::provider::Message;
     use crate::tools::testing;
+
+    #[tokio::test]
+    async fn inspect_overwrite_reopen_and_deliver() {
+        use axum::{
+            body::Bytes,
+            extract::Query,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        let store = Arc::new(Mutex::new(HashMap::new()));
+        let writes = store.clone();
+        let app = Router::new()
+            .route(
+                "/attachments",
+                post(
+                    move |Query(params): Query<HashMap<String, String>>, bytes: Bytes| async move {
+                        let file = attachment::describe(params["name"].clone(), &bytes);
+                        writes.lock().unwrap().insert(file.sha256.clone(), bytes);
+                        Json(file)
+                    },
+                ),
+            )
+            .route(
+                "/attachments/{id}",
+                get(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        store.lock().unwrap()[&id].clone()
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_, tokens) = watch::channel(pb::Tokens::default());
+        let registry = Registry::default_set()
+            .with_attachments(&url, tokens, true)
+            .unwrap();
+        let (_dir, mut ctx) = testing::ctx();
+        ctx.attachments = registry.attachments.clone();
+        let c = ctx.attachments.as_ref().unwrap();
+        let path = ctx.workdir.join("same file");
+        let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let local = json!({"file_path":path});
+        let out = registry
+            .get("Read")
+            .unwrap()
+            .call(local.clone(), &ctx, CancellationToken::new())
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        c.observe(&Event::ToolResult {
+            call_id: "1".into(),
+            name: "Read".into(),
+            content: out.content,
+            meta: out.meta,
+            is_error: false,
+        });
+        std::fs::write(&path, b"%PDF-1.7").unwrap();
+        let id = attachment::digest(&png);
+        Action::View
+            .run(json!({"attachment_id":id}), &ctx)
+            .await
+            .unwrap();
+        let shared = Action::Share
+            .run(json!({"files":[local,{"attachment_id":id}]}), &ctx)
+            .await
+            .unwrap();
+        let files = &shared.meta["attachments"];
+        assert_eq!(files[0]["sha256"], attachment::digest(b"%PDF-1.7"));
+        assert_eq!(files[1]["sha256"], id);
+    }
 
     #[tokio::test]
     async fn retained_ids_survive_eviction_and_reshare_without_reading_a_path() {
