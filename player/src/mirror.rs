@@ -68,6 +68,10 @@ impl Mirror {
         Ok(Some(last.clone()))
     }
 
+    pub fn has_commit(&self) -> bool {
+        self.last.is_some()
+    }
+
     /// Whether the log's last commit has files (a dirigent's workspace never has any).
     pub async fn has_files(&self) -> bool {
         match &self.last {
