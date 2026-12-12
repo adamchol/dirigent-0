@@ -163,6 +163,15 @@ spec:
             {{- end }}
             {{- end }}
           env:
+            {{- with .Values.search.brave }}
+            {{- if .existingSecret }}
+            - name: DIRIGENT_BRAVE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret | quote }}
+                  key: {{ required "search.brave.key is required" .key | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.auth.google.cli }}
             {{- if and (eq $.Values.auth.mode "oidc") .clientId }}
             - name: DIRIGENT_OIDC_CLI_CLIENT_ID

@@ -34,7 +34,7 @@ So to tell sessions on a repository how to build, test or behave, put it in the 
 
 ## Tools
 
-A coder has six tools, with the names, parameters and messages of Claude Code's, so models trained on
+A coder has six local tools, with the names, parameters and messages of Claude Code's, so models trained on
 those use them well. File tools require absolute paths inside the workspace, scratch or memory (symlinks included).
 
 | Tool | Does | Limits |
@@ -45,8 +45,9 @@ those use them well. File tools require absolute paths inside the workspace, scr
 | **Edit** | Replaces an exact string in a file (or every occurrence, with `replace_all`). | The file must have been read and not changed since; the string must occur exactly once otherwise. |
 | **Glob** | Finds files by pattern, newest first. | Respects `.gitignore`, skips hidden files; at most 100 results. |
 | **Grep** | Searches file contents (ripgrep's engine): files with matches, matching lines with context, or counts. | Respects `.gitignore`; 250 results by default (`head_limit`); lines over 500 characters cut. |
+| **WebSearch** (optional) | Sends a public query and optional domain filters to Brave through control. | 1–10 results (default 5), with title, URL and snippet. [Configuration](../operating/configuration.md#search). |
 
-Read, Glob and Grep calls in one reply run at the same time; Bash, Write and Edit run one after
+Read, Glob, Grep and WebSearch calls in one reply run at the same time; Bash, Write and Edit run one after
 another, in the order the model called them.
 
 ### What commands see

@@ -16,6 +16,12 @@ images:
   # are its own: ingestion.imagePullSecrets ([{name: …}])
   pullSecrets: []
 
+# Optional WebSearch for coders. Only control gets the Brave Search API key.
+search:
+  brave:
+    existingSecret: "" # disabled unless set to a Secret in this namespace
+    key: apiKey
+
 # Who signs in. `oidc`: with Google, as `user:<email>`; `declared`: whoever the web's box says,
 # unverified (dev only).
 auth:

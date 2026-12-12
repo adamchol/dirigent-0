@@ -119,6 +119,8 @@ message Tokens {
   // The session's secrets, by name: its own, and its owner's for all their sessions (the
   // session's winning), for its tools' environment. Sent again at once when they change.
   map<string, string> secrets = 7;
+  // Control offers WebSearch. Its provider credential never goes to the player.
+  bool web_search = 8;
 }
 
 // Any time after `Acquired`: the session was stopped. The player finishes the turn running
