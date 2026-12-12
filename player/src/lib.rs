@@ -344,10 +344,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .await?;
         let mirror: Option<&'static Mutex<Mirror>> =
             mirror.map(|m| &*Box::leak(Box::new(Mutex::new(m))));
+        let scratch_dir = tempfile::Builder::new()
+            .prefix("scratch-")
+            .tempdir_in(state.canonicalize()?)?;
+        let scratch: &'static Path = Box::leak(scratch_dir.path().to_path_buf().into_boxed_path());
         let (system, tools): (&'static str, Registry) = match spec.part {
             // after the workspace is made: its AGENTS.md is part of the prompt
             Part::Coder => (
-                Box::leak(build_system_prompt(workdir, environment).into_boxed_str()),
+                Box::leak(
+                    format!(
+                        "{}\nScratch ($DIRIGENT_SCRATCH): {}\n",
+                        build_system_prompt(workdir, environment),
+                        scratch.display()
+                    )
+                    .into_boxed_str(),
+                ),
                 Registry::default_set(),
             ),
             Part::Dirigent => {
@@ -368,6 +379,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             workdir,
             checkpoints,
             mirror,
+            scratch: Some(scratch),
             secrets: Secrets::new(lease.tokens()),
         };
         info!(

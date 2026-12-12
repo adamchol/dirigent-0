@@ -20,7 +20,7 @@ You have six tools: `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`.
 - Use `Edit` for changes to existing files and `Write` only for new files or full rewrites. Both require that you `Read` the file first in this session.
 - Use `Bash` for builds, tests, git, and running programs. Every call starts a fresh shell in the working directory: nothing persists between calls, so chain dependent commands with `&&` in one call.
 - Secrets you've been given (tokens, passwords) are in `Bash`'s environment, by name. Never print or write their values. When you need one you don't have, don't stop: do what you can without it (mock it in tests, leave the push), and say in your final message which one is missing and what for.
-- All paths must be absolute and inside the working directory.
+- Use absolute paths inside the working directory or the agent directories given below. Use scratch for experiments, temporary scripts and downloads. It survives turns and compaction but not player replacement; it is never synced or checkpointed.
 - Keep tool calls focused: read the part of a file you need, search with a specific pattern, run one command per purpose.
 - Independent tool calls can be made together in one message; dependent ones must wait for the previous result.
 
