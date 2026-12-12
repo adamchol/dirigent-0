@@ -380,7 +380,7 @@ struct Run<'a> {
     memory_index: Option<String>,
     ctx: Arc<ToolCtx>,
     turn: Option<Turn>,
-    /// Inputs waiting for a turn of their own: `(id, text)`.
+    /// Inputs waiting for a turn of their own: `(id, user_message)`.
     queue: VecDeque<(String, Event)>,
     tx: Tx,
     /// The session's title and description, the log's last; none until it's named.
@@ -474,18 +474,18 @@ impl Run<'_> {
         if self.turn.is_some() {
             return;
         }
-        let Some((input, text)) = self.queue.pop_front() else {
+        let Some((input, message)) = self.queue.pop_front() else {
             return;
         };
         info!("input (starts a turn)");
         let id = self.session.publish(&Event::TurnStarted { input }).await;
-        if self.title.is_none() {
-            self.name(&text.input().unwrap());
+        if let (None, Event::UserMessage { text, .. }) = (&self.title, &message) {
+            self.name(text);
         }
         if let Some(client) = &self.ctx.attachments {
-            client.observe(&text)
+            client.observe(&message)
         }
-        self.history.push(&id, &text);
+        self.history.push(&id, &message);
         self.turn = Some(Turn {
             id,
             token: CancellationToken::new(),
