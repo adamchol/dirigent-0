@@ -4,6 +4,12 @@ control's HTTP API, as the web and the CLI use it. Through the web it's at `http
 control itself listens on port 8090. Bodies are JSON; errors are plain text with a status.
 The web serves one route of its own, unauthenticated: `GET /version`, `{"version"}`, the web's.
 
+## Session attachments
+
+These routes use raw bytes rather than JSON for file transfers. The owner posts a still image to `POST /sessions/{id}/attachments?name=...` and includes the returned reference in `user_message.attachments`. `GET /sessions/{id}/attachments/{sha256}` downloads the original for the owner or a viewer; `?thumbnail=true` renders an image preview on demand.
+
+The active player uses its chlive bearer token at `POST /attachments?name=...` (any file; `&inspect=true` requires an image) and `GET /attachments/{sha256}` (image-sized inputs). Control derives the session from the connection. References carry `sha256`, `name`, `media_type`, byte `size`, optional `width` and `height`, and optional per-share `caption`. The player's `tool_result.meta.attachments` records inspections and deliveries. Only a successful `ShareFile` presents a gallery in chat.
+
 ## Authentication
 
 Every route but `GET /auth`, `GET /health` and `GET /.well-known/jwks.json` needs a caller:

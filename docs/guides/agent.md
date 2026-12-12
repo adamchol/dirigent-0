@@ -40,7 +40,10 @@ those use them well. File tools require absolute paths inside the workspace, scr
 | Tool | Does | Limits |
 |---|---|---|
 | **Bash** | Runs a command with `bash -c` in the workspace. | Default timeout 2 minutes, at most 10. Output (stdout and stderr together) over 30,000 characters keeps its first 20,000 and last 10,000. A nonzero exit is reported as an error with its code. |
-| **Read** | Reads a file, numbered like `cat -n`. | 2,000 lines by default (`offset`, `limit` for more); lines over 2,000 characters are cut; at most 50 KB per call; binary files and files over 4 MiB (32 MiB in scratch) are refused. |
+| **Read** | Reads numbered text or inspects a still image. | Text: 2,000 lines by default (`offset`, `limit` for more), lines cut at 2,000 characters, 50 KB per call, files up to 4 MiB (32 MiB in scratch). Images as below. |
+| **ViewImage** | Inspect a local image (`file_path`) or reopen a session image (`attachment_id`). | Still PNG, JPEG or WebP up to 10 MiB and 32 megapixels. |
+| **ListAttachments** | Look up IDs from session history, including compacted turns. | 40 per page, newest first. |
+| **ShareFile** | Deliver files in chat, each by absolute path or attachment ID, with optional captions. | Up to eight files, 100 MiB each. Only supported images preview inline. |
 | **Write** | Writes a whole file, making parent directories. | An existing file must have been read first, and not changed since. |
 | **Edit** | Replaces an exact string in a file (or every occurrence, with `replace_all`). | The file must have been read and not changed since; the string must occur exactly once otherwise. |
 | **Glob** | Finds files by pattern, newest first. | Respects `.gitignore`, skips hidden files; at most 100 results. |
@@ -48,8 +51,23 @@ those use them well. File tools require absolute paths inside the workspace, scr
 | **WebFetch** | GET a public HTTP(S) URL. Prefers native Markdown, converts HTML, leaves other text unformatted. | 30 seconds, five redirects, 10 MiB decoded. Returns up to 30,000 characters, including an outline for long documents. |
 | **WebSearch** (optional) | Sends a public query and optional domain filters to Brave through control. | 1–10 results (default 5), with title, URL and snippet. [Configuration](../operating/configuration.md#search). |
 
-Read, Glob, Grep, WebFetch and WebSearch calls in one reply run at the same time; Bash, Write and
-Edit run one after another, in the order the model called them.
+Read, ViewImage, ListAttachments, Glob, Grep, WebFetch and WebSearch calls in one reply run at the
+same time; Bash, Write, Edit and ShareFile run one after another, in call order.
+
+### Images and files
+
+Paste, drop or pick up to eight images per message, with or without text. They enter the model's
+visual context directly. Claude prefers Read for local images; GPT prefers ViewImage. Inspected
+images appear inside tool activity. Ask the coder to share a result to see it directly in chat:
+click an image to zoom and pan, or its filename to download the original. Other files (including
+PDFs, archives, SVG and HTML) are downloads only. Treat downloads as untrusted.
+
+Each original is stored once per session by SHA-256. Overwriting a screenshot doesn't change past
+observations. The latest visual inputs stay in context until compaction or the 12-image limit
+(oldest four dropped together); the model can look up earlier references and reopen them.
+Sharing doesn't feed another copy to the model. All session viewers can access attachments,
+including inspection results, until permanent deletion. Avoid sensitive screenshots: text secret
+filtering can't remove credentials visible in pixels or embedded in archives.
 
 ### Reading web documents
 
