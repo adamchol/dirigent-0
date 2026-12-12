@@ -1,5 +1,5 @@
 //! Session-scoped originals in control; only derived visual inputs in this player's cache.
-use super::{opt_str, Registry, Tool, ToolCtx, ToolOutput};
+use super::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::provider::{Request, ToolSpec};
 use anyhow::{anyhow, ensure, Result};
 use async_trait::async_trait;
@@ -224,16 +224,35 @@ impl Client {
             }
         }
     }
-    async fn resolve(&self, input: &Value, ctx: &ToolCtx, inspect: bool) -> Result<Attachment> {
-        let mut f = match (opt_str(input, "file_path"), opt_str(input, "attachment_id")) {
+    fn source(&self, input: &Value, ctx: &ToolCtx) -> Result<Source> {
+        // Some providers fill unused optional strings with empty placeholders.
+        let field = |key: &str| -> Result<Option<&str>> {
+            match &input[key] {
+                Value::Null => Ok(None),
+                Value::String(s) if s.trim().is_empty() => Ok(None),
+                Value::String(s) => {
+                    ensure!(
+                        ctx.secrets.redact(s) == *s,
+                        "Input contains a session secret"
+                    );
+                    Ok(Some(s))
+                }
+                _ => Err(anyhow!("Expected a string for {key}")),
+            }
+        };
+        let source = match (field("file_path")?, field("attachment_id")?) {
             (Some(p), None) if self.local => {
                 let path = ctx.resolve(p).map_err(anyhow::Error::msg)?;
-                let bytes = read(&path, if inspect { IMAGE_LIMIT } else { FILE_LIMIT }).await?;
-                self.upload(ctx, &path, bytes, inspect).await?
+                let meta = path.metadata()?;
+                ensure!(
+                    meta.is_file() && meta.len() <= FILE_LIMIT as u64,
+                    "Expected a regular file up to 100 MiB"
+                );
+                Origin::Local(p.to_owned())
             }
             (None, Some(id)) => {
                 let id = id.strip_prefix("sha256:").unwrap_or(id);
-                let f = self
+                let file = self
                     .files
                     .lock()
                     .unwrap()
@@ -242,22 +261,54 @@ impl Client {
                     .find(|f| f.sha256 == id)
                     .cloned()
                     .ok_or_else(|| anyhow!("Unknown attachment; use ListAttachments"))?;
+                ensure!(
+                    ctx.secrets.redact(&file.name) == file.name,
+                    "Filename contains a session secret"
+                );
+                Origin::Stored(file)
+            }
+            _ => {
+                return Err(anyhow!(
+                "Provide exactly one non-empty absolute file_path (coder only) or attachment_id"
+            ))
+            }
+        };
+        Ok(Source {
+            origin: source,
+            caption: field("caption")?.map(String::from),
+        })
+    }
+
+    async fn resolve(&self, source: Source, ctx: &ToolCtx, inspect: bool) -> Result<Attachment> {
+        let mut f = match source.origin {
+            Origin::Local(p) => {
+                // Prior uploads may have taken time; check path containment again.
+                let path = ctx.resolve(&p).map_err(anyhow::Error::msg)?;
+                let bytes = read(&path, if inspect { IMAGE_LIMIT } else { FILE_LIMIT }).await?;
+                self.upload(ctx, &path, bytes, inspect).await?
+            }
+            Origin::Stored(f) => {
                 if inspect {
-                    self.visual(id)
+                    self.visual(&f.sha256)
                         .await
                         .map_err(|_| anyhow!("Image unavailable or unsupported"))?;
                 }
                 f
             }
-            _ => {
-                return Err(anyhow!(
-                    "Provide exactly one absolute file_path (coder only) or attachment_id"
-                ))
-            }
         };
-        f.caption = opt_str(input, "caption").map(String::from);
+        f.caption = source.caption;
         Ok(f)
     }
+}
+
+struct Source {
+    origin: Origin,
+    caption: Option<String>,
+}
+
+enum Origin {
+    Local(String),
+    Stored(Attachment),
 }
 fn output(files: Vec<Attachment>, shared: bool) -> ToolOutput {
     let action = if shared { "Shared" } else { "Inspected" };
@@ -285,11 +336,6 @@ impl Action {
             .attachments
             .as_ref()
             .ok_or_else(|| anyhow!("Attachment service unavailable"))?;
-        let json = input.to_string();
-        ensure!(
-            ctx.secrets.redact(&json) == json,
-            "Input contains a session secret"
-        );
         match self {
             Self::List => {
                 let offset = super::opt_u64(&input, "offset").unwrap_or(0) as usize;
@@ -299,15 +345,23 @@ impl Action {
                     json!({"total":files.len(),"files":page}).to_string(),
                 ))
             }
-            Self::View => Ok(output(vec![c.resolve(&input, ctx, true).await?], false)),
+            Self::View => Ok(output(
+                vec![c.resolve(c.source(&input, ctx)?, ctx, true).await?],
+                false,
+            )),
             Self::Share => {
                 let list = input["files"]
                     .as_array()
                     .ok_or_else(|| anyhow!("Expected files"))?;
                 ensure!((1..=8).contains(&list.len()), "Share 1–8 files");
+                // Reject malformed batches before uploading any of their files.
+                let sources = list
+                    .iter()
+                    .map(|item| c.source(item, ctx))
+                    .collect::<Result<Vec<_>>>()?;
                 let mut files = vec![];
-                for item in list {
-                    files.push(c.resolve(item, ctx, false).await?)
+                for source in sources {
+                    files.push(c.resolve(source, ctx, false).await?)
                 }
                 Ok(output(files, true))
             }
@@ -423,6 +477,24 @@ mod tests {
             meta: out.meta,
             is_error: false,
         });
+        for tool in ["ViewImage", "ShareFile"] {
+            let item = json!({"file_path":path,"attachment_id":""});
+            let input = if tool == "ShareFile" {
+                json!({"files":[item]})
+            } else {
+                item
+            };
+            let out = registry
+                .get(tool)
+                .unwrap()
+                .call(input, &ctx, CancellationToken::new())
+                .await;
+            assert!(!out.is_error, "{tool}: {}", out.content);
+            assert_eq!(
+                out.meta["attachments"][0]["sha256"],
+                attachment::digest(&png)
+            );
+        }
         std::fs::write(&path, b"%PDF-1.7").unwrap();
         let id = attachment::digest(&png);
         Action::View
@@ -436,6 +508,103 @@ mod tests {
         let files = &shared.meta["attachments"];
         assert_eq!(files[0]["sha256"], attachment::digest(b"%PDF-1.7"));
         assert_eq!(files[1]["sha256"], id);
+    }
+
+    fn share_context() -> (tempfile::TempDir, ToolCtx, String) {
+        let (dir, mut ctx) = testing::ctx();
+        let (_, tokens) = watch::channel(pb::Tokens::default());
+        ctx.attachments = Registry::default_set()
+            .with_attachments("http://127.0.0.1:1", tokens, true)
+            .unwrap()
+            .attachments;
+        let file = attachment::describe("sample.txt".into(), b"sample");
+        let id = file.sha256.clone();
+        ctx.attachments
+            .as_ref()
+            .unwrap()
+            .observe(&Event::UserMessage {
+                text: String::new(),
+                via: None,
+                attachments: vec![file],
+            });
+        (dir, ctx, id)
+    }
+
+    #[tokio::test]
+    async fn share_accepts_empty_unused_path() {
+        let (_dir, ctx, id) = share_context();
+        for path in [json!(""), json!(" \t"), Value::Null] {
+            let out = Action::Share
+                .run(
+                    json!({"files":[{"file_path":path,"attachment_id":id,"caption":""}]}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out.meta["attachments"][0]["sha256"], id);
+            assert!(out.meta["attachments"][0].get("caption").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn share_rejects_malformed_or_ambiguous_sources() {
+        let (_dir, ctx, id) = share_context();
+        for item in [
+            json!({}),
+            json!({"file_path":"", "attachment_id":" "}),
+            json!({"file_path":"/other", "attachment_id":id}),
+            json!({"file_path":false,"attachment_id":id}),
+            json!({"caption":123,"attachment_id":id}),
+            json!({"attachment_id":"unknown"}),
+        ] {
+            assert!(
+                Action::Share
+                    .run(json!({"files":[item]}), &ctx)
+                    .await
+                    .is_err(),
+                "{item}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn share_validates_the_whole_batch_before_upload() {
+        let (_dir, ctx, id) = share_context();
+        let path = ctx.workdir.join("local");
+        std::fs::write(&path, "sample").unwrap();
+        let out = Action::Share
+            .call(
+                json!({"files":[{"file_path":path},{"attachment_id":"unknown"}]}),
+                &ctx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(out.is_error && out.content.contains("Unknown attachment"));
+        assert!(out.meta.is_null());
+        for n in [0, 8, 9] {
+            let files = vec![json!({"attachment_id":id}); n];
+            assert_eq!(
+                Action::Share
+                    .run(json!({"files":files}), &ctx)
+                    .await
+                    .is_ok(),
+                n == 8
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn share_checks_decoded_caption_for_secrets() {
+        let (_dir, mut ctx, id) = share_context();
+        let value = "dummy\"quoted";
+        ctx.secrets = crate::secrets::Secrets::channel(&[("TEST", value)]).1;
+        assert!(Action::Share
+            .run(
+                json!({"files":[{"attachment_id":id,"caption":value}]}),
+                &ctx
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]
