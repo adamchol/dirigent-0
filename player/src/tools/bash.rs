@@ -74,6 +74,9 @@ impl Tool for Bash {
             }
         }
         cmd.envs(ctx.secrets.env());
+        if let Some(path) = ctx.memory {
+            cmd.env("DIRIGENT_MEMORY", path);
+        }
         if let Some(path) = ctx.scratch {
             cmd.env("DIRIGENT_SCRATCH", path);
         }

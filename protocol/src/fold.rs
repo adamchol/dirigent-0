@@ -70,6 +70,7 @@ impl Fold {
             | Event::ToolResult { .. }
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
+            | Event::MemoryChanged { .. }
             | Event::SecretsChanged { .. }
             | Event::Imported { .. }
             | Event::ModelChanged { .. } => Some(ev.clone()),

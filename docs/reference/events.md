@@ -17,8 +17,9 @@ can follow it, and the session's owner (and its player) write to it.
 | `data` | JSON string | Its fields. |
 
 Rows of kind `model_delta` (streamed text) are kept one day; the finished reply is in
-`assistant_message`. Rows of kind `files_changed` carry workspace bundles and are read apart from
-the rest.
+`assistant_message`. `files_changed` carries workspace bundles. `memory_changed` carries an
+independent chain of session memory bundles with the same fields. Players read each separately
+from the conversation; workspace sync reads only `files_changed`.
 
 Who may write which kinds is enforced by chlive: owners write `user_message`, `user_interrupt`,
 `titled` and `secret_answered`; players write any kind; viewers write nothing.
