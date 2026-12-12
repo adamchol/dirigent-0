@@ -77,7 +77,7 @@ impl Fold {
         }
     }
 
-    /// Inputs no turn has taken, oldest first: `(id, text)`.
+    /// Inputs no turn has taken, oldest first: `(id, user_message)`.
     pub fn queued(&self) -> &[(String, Event)] {
         &self.queued
     }
@@ -122,6 +122,25 @@ mod tests {
             reason: TurnEndReason::Completed,
             interrupt: interrupt.map(Into::into),
         }
+    }
+
+    #[test]
+    fn images_survive_queueing_and_steering() {
+        let image = Event::UserMessage {
+            text: String::new(),
+            via: None,
+            attachments: vec![crate::attachment::describe(
+                "screen.png".into(),
+                b"original",
+            )],
+        };
+        let (_, handled) = fold(&[
+            ("a", image.clone()),
+            ("b", image.clone()),
+            ("t", start("a")),
+            ("s", Event::Steered { input: "b".into() }),
+        ]);
+        assert_eq!(handled, [image.clone(), image]);
     }
 
     #[test]
