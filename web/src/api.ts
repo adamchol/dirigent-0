@@ -107,10 +107,12 @@ export function provider(s: SessionInfo): Provider {
   return s.spec.provider ?? "anthropic";
 }
 
+export function authHeaders(who: Who): Record<string, string> {
+  return who.token ? { authorization: `Bearer ${who.token}` } : { "dirigent-user": who.user };
+}
+
 async function call(who: Who, method: string, path: string, body?: unknown): Promise<Response> {
-  const headers: Record<string, string> = who.token
-    ? { authorization: `Bearer ${who.token}` }
-    : { "dirigent-user": who.user };
+  const headers = authHeaders(who);
   if (body !== undefined) headers["content-type"] = "application/json";
   const res = await fetch(`/api${path}`, {
     method,

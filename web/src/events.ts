@@ -57,6 +57,16 @@ export type ContentBlock =
   | { type: "tool_call"; id: string; name: string; input: unknown }
   | { type: "tool_result"; call_id: string; content: string; is_error?: boolean };
 
+export interface Attachment {
+  sha256: string;
+  name: string;
+  media_type: string;
+  size: number;
+  width?: number;
+  height?: number;
+  caption?: string;
+}
+
 export interface Usage {
   input: number;
   output: number;
@@ -76,7 +86,7 @@ export type Event =
   | { kind: "workspace_restored"; data: { snapshot: string } }
   | { kind: "checkpoint"; data: { turn: string; snapshot: string } }
   | { kind: "checkpoint_failed"; data: { turn: string; error: string } }
-  | { kind: "user_message"; data: { text: string; via?: string } }
+  | { kind: "user_message"; data: { text: string; via?: string; attachments?: Attachment[] } }
   | {
       kind: "session_update";
       data: {
@@ -123,13 +133,14 @@ export interface Named {
 /** One thing the timeline shows. `key` is stable across updates (row ids, call ids). */
 export type Item =
   /** `queued` until a turn takes it; `via`, the dirigent session that wrote it as its author. */
-  | { t: "user"; key: string; author: string; ts: string | Date; text: string; queued: boolean; via?: string }
+  | { t: "user"; key: string; author: string; ts: string | Date; text: string; queued: boolean; via?: string; attachments?: Attachment[] }
+  | { t: "shared"; key: string; attachments: Attachment[] }
   /** What happened in a session a dirigent directs: an input of its, as a message is. */
   | { t: "update"; key: string; session: string; what: string; reply?: string; queued: boolean }
   | { t: "text"; key: string; text: string }
   | { t: "thinking"; key: string; text: string }
   /** A tool call with its result, once there is one. */
-  | { t: "tool"; key: string; name: string; input: unknown; result?: { content: string; isError: boolean } }
+  | { t: "tool"; key: string; name: string; input: unknown; result?: { content: string; isError: boolean; attachments?: Attachment[] } }
   /** A dirigent asking its owner for a secret a session needs (its `request_secret` call), and
    * their answer, once given. */
   | {
@@ -216,6 +227,7 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
           text: e.data.text,
           queued: true,
           ...(e.data.via ? { via: e.data.via } : {}),
+          ...(e.data.attachments ? { attachments: e.data.attachments } : {}),
         };
         users.set(row.id, user);
         items.push(user);
@@ -276,12 +288,18 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
         });
         break;
       case "tool_result": {
-        const result = { content: e.data.content, isError: e.data.is_error };
+        const files = (e.data.meta as { attachments?: Attachment[] } | null)?.attachments;
+        const attachments = e.data.is_error || !Array.isArray(files) ? [] : files;
+        const result = {
+          content: e.data.content, isError: e.data.is_error,
+          ...(attachments.length && e.data.name !== "ShareFile" ? { attachments } : {}),
+        };
         const request = requests.get(e.data.call_id);
         const tool = tools.get(e.data.call_id);
         if (request) request.result = result;
         else if (tool) tool.result = result;
         else items.push({ t: "tool", key: e.data.call_id, name: e.data.name, input: undefined, result });
+        if (e.data.name === "ShareFile" && attachments.length) items.push({ t: "shared", key: `shared:${row.id}`, attachments });
         break;
       }
       case "turn_ended":

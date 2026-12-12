@@ -3,6 +3,8 @@
 // may read it (`Viewers`, in the top bar). What the status bar shows of it goes up by `report`.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AttachmentSession, useUploads } from "./Attachments.tsx";
+import type { Attachment } from "./events.ts";
 import type { LiveClient } from "@chlive/client";
 import { useLiveQuery } from "@chlive/client/react";
 import { AnimatePresence, motion } from "motion/react";
@@ -180,13 +182,15 @@ export function Session(props: {
   }
 
   // a message is for a turn: an idle session is started for it, as a dirigent's send_message does
-  async function send(text: string) {
-    if (!(await write("user_message", { text })) || props.info?.player) return;
+  async function send(text: string, attachments: Attachment[]) {
+    if (!(await write("user_message", { text, ...(attachments.length ? { attachments } : {}) }))) return false;
+    if (props.info?.player) return true;
     try {
       await api.start(props.who, props.id);
     } catch (e) {
       toast.error("Not started", { description: (e as Error).message });
     }
+    return true;
   }
 
   // a dirigent's request for a secret: provided through control, then answered in the log
@@ -246,6 +250,7 @@ export function Session(props: {
         </div>
       )}
 
+      <AttachmentSession.Provider key={`${props.id}:${props.who.user}`} value={{ id: props.id, who: props.who }}>
       <MessageScrollerProvider key={props.id}>
         <MessageScroller className="flex-1">
           <MessageScrollerViewport>
@@ -301,6 +306,7 @@ export function Session(props: {
         send={send}
         interrupt={() => openTurn && write("user_interrupt", { turn: openTurn })}
       />
+      </AttachmentSession.Provider>
       <ProvideDialog
         request={providing}
         title={providing ? (titles.get(providing.session)?.title ?? `session ${providing.session.slice(0, 8)}`) : ""}
@@ -330,23 +336,24 @@ function Loading() {
 }
 
 /** The message box; `closed`, why it takes none. */
-function Composer(props: { closed: string | null; running: boolean; send: (text: string) => void; interrupt: () => void }) {
+function Composer(props: { closed: string | null; running: boolean; send: (text: string, attachments: Attachment[]) => Promise<boolean>; interrupt: () => void }) {
   const [draft, setDraft] = useState("");
+  const uploads = useUploads(props.closed !== null);
+  const disabled = props.closed !== null || uploads.busy || (!draft.trim() && !uploads.attached);
   const box = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!props.closed) box.current?.focus();
   }, [props.closed]);
 
-  function submit(e?: React.FormEvent) {
+  async function submit(e?: React.FormEvent) {
     e?.preventDefault();
-    const text = draft.trim();
-    if (!text || props.closed) return;
-    setDraft("");
-    props.send(text);
+    if (disabled) return;
+    if (await uploads.send(refs => props.send(draft.trim(), refs))) setDraft("");
   }
 
   return (
-    <form onSubmit={submit} className="mx-auto w-full max-w-185 shrink-0 px-6 pb-4">
+    <form {...uploads.handlers} onSubmit={submit} className="mx-auto w-full max-w-185 shrink-0 px-6 pb-4">
+      {uploads.previews}
       <InputGroup className="h-auto items-end rounded-lg border-border bg-panel shadow-none dark:bg-panel">
         <label htmlFor="message" className="sr-only">
           Message
@@ -356,6 +363,7 @@ function Composer(props: { closed: string | null; running: boolean; send: (text:
           ref={box}
           value={draft}
           disabled={props.closed !== null}
+          readOnly={uploads.busy}
           rows={2}
           className="max-h-48 min-h-14 py-2.5 text-[14px] text-strong field-sizing-content"
           placeholder={
@@ -381,8 +389,9 @@ function Composer(props: { closed: string | null; running: boolean; send: (text:
               </motion.div>
             )}
           </AnimatePresence>
+          {uploads.button}
           <motion.div whileTap={{ scale: 0.94 }}>
-            <InputGroupButton type="submit" variant="default" size="sm" className="h-7 px-3 font-medium" disabled={props.closed !== null || !draft.trim()}>
+            <InputGroupButton type="submit" variant="default" size="sm" className="h-7 px-3 font-medium" disabled={disabled}>
               Send ⏎
             </InputGroupButton>
           </motion.div>
