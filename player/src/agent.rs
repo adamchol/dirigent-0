@@ -1253,6 +1253,7 @@ mod tests {
         let task = tokio::spawn(async move {
             if let Some(dir) = mirror {
                 let m = Mirror::open(dir, workdir, &[]).await?;
+                agent.memory = Some(Arc::new(crate::memory::Memory::open(dir, vec![]).await?));
                 agent.mirror = Some(Box::leak(Box::new(tokio::sync::Mutex::new(m))));
             }
             let log = session.load().await?;
@@ -1858,6 +1859,52 @@ mod tests {
             said.contains("<secret_answer session=\\\"s1\\\" name=\\\"GITHUB_TOKEN\\\">provided</secret_answer>"),
             "{said}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_notes_are_published_before_the_result_and_loaded_after_compaction() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = Box::leak(state.path().to_path_buf().into_boxed_path());
+        let h = start(Vec::new(), SMALL, None, Some(dir), Secrets::none());
+        h.provider.reset([
+            Script::text("first", Duration::ZERO),
+            tool_script(&[(
+                "c1",
+                "Bash",
+                json!({"command":"echo persistent-note > \"$DIRIGENT_MEMORY/MEMORY.md\"; printf '%05000d' 0"}),
+            )]),
+            too_long(),
+            Script::text("## Goal SUMMARY", Duration::ZERO),
+            Script::text("done", Duration::ZERO),
+        ]);
+        h.send(&FIRST.repeat(10)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !h
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::TurnEnded { .. }))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        h.send("remember").await;
+        let published = h.published.clone();
+        let (_, requests) = h.finish(2).await;
+        let log = published.lock().unwrap();
+        let notes = log
+            .iter()
+            .position(|(_, e)| matches!(e, Event::MemoryChanged { .. }))
+            .unwrap();
+        let result = log
+            .iter()
+            .position(|(_, e)| matches!(e, Event::ToolResult { .. }))
+            .unwrap();
+        assert!(notes < result);
+        assert!(requests.last().unwrap().messages[0]
+            .text()
+            .contains("persistent-note"));
     }
 
     #[tokio::test]

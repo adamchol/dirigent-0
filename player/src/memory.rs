@@ -52,9 +52,16 @@ impl Memory {
     }
 
     pub async fn snapshot(&self, why: &str) -> Vec<Event> {
-        self.mirror
-            .lock()
-            .await
+        let mut mirror = self.mirror.lock().await;
+        // Unlike a workspace, unused memory needs no initial empty commit. Once
+        // notes exist, an empty directory may be a deletion and must be recorded.
+        if self.path.canonicalize().as_deref().ok() != Some(self.path)
+            || (!mirror.has_commit()
+                && fs::read_dir(self.path).is_ok_and(|mut entries| entries.next().is_none()))
+        {
+            return Vec::new();
+        }
+        mirror
             .snapshot(why)
             .await
             .into_iter()
@@ -109,6 +116,7 @@ mod tests {
     async fn restore_edits_and_deletions_into_another_player() {
         let state = tempfile::tempdir().unwrap();
         let first = Memory::open(state.path(), vec![]).await.unwrap();
+        assert!(first.snapshot("unused").await.is_empty());
         fs::write(first.path.join("MEMORY.md"), "first").unwrap();
         fs::write(first.path.join("topic.md"), "topic").unwrap();
         let mut log = first.snapshot("write").await;
