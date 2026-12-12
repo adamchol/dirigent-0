@@ -79,6 +79,7 @@ fn client(stack: &Stack) -> LiveClient {
 async fn say(stack: &Stack, session: &str, text: &str) {
     let event = Event::UserMessage {
         text: text.into(),
+        attachments: vec![],
         via: None,
     };
     let row = EventRow::new(session, uuid::Uuid::new_v4().to_string(), &event);

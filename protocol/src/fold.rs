@@ -17,7 +17,7 @@ pub struct OpenTurn {
 
 #[derive(Debug, Default)]
 pub struct Fold {
-    queued: Vec<(String, String)>,
+    queued: Vec<(String, Event)>,
     open: Option<OpenTurn>,
 }
 
@@ -30,7 +30,7 @@ impl Fold {
             Event::UserMessage { .. }
             | Event::SessionUpdate { .. }
             | Event::SecretAnswered { .. } => {
-                let text = ev.input().expect("an input");
+                let text = ev.as_message();
                 self.queued.push((id.to_string(), text));
                 None
             }
@@ -78,7 +78,7 @@ impl Fold {
     }
 
     /// Inputs no turn has taken, oldest first: `(id, text)`.
-    pub fn queued(&self) -> &[(String, String)] {
+    pub fn queued(&self) -> &[(String, Event)] {
         &self.queued
     }
 
@@ -88,8 +88,7 @@ impl Fold {
 
     fn take(&mut self, input: &str) -> Option<Event> {
         let pos = self.queued.iter().position(|(id, _)| id == input)?;
-        let (_, text) = self.queued.remove(pos);
-        Some(Event::UserMessage { text, via: None })
+        Some(self.queued.remove(pos).1)
     }
 }
 
@@ -107,6 +106,7 @@ mod tests {
     fn msg(text: &str) -> Event {
         Event::UserMessage {
             text: text.into(),
+            attachments: vec![],
             via: None,
         }
     }
@@ -128,7 +128,7 @@ mod tests {
     fn a_message_counts_where_a_turn_takes_it() {
         let (f, handled) = fold(&[("m1", msg("a")), ("m2", msg("b")), ("t1", start("m2"))]);
         assert_eq!(handled, vec![msg("b")]);
-        assert_eq!(f.queued(), [("m1".to_string(), "a".to_string())]);
+        assert_eq!(f.queued(), [("m1".to_string(), msg("a"))]);
         assert_eq!(f.open().map(|t| t.id.as_str()), Some("t1"));
     }
 

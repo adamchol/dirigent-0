@@ -130,7 +130,11 @@ impl Log {
 
     /// An input: it joins the open turn (as a steer), or starts one.
     pub fn input(&mut self, text: String) {
-        let input = self.push(Event::UserMessage { text, via: None });
+        let input = self.push(Event::UserMessage {
+            text,
+            attachments: vec![],
+            via: None,
+        });
         match self.in_turn {
             true => self.push(Event::Steered { input }),
             false => self.push(Event::TurnStarted { input }),

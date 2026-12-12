@@ -375,7 +375,7 @@ struct Run<'a> {
     ctx: Arc<ToolCtx>,
     turn: Option<Turn>,
     /// Inputs waiting for a turn of their own: `(id, text)`.
-    queue: VecDeque<(String, String)>,
+    queue: VecDeque<(String, Event)>,
     tx: Tx,
     /// The session's title and description, the log's last; none until it's named.
     title: Option<(String, String)>,
@@ -393,15 +393,14 @@ impl Run<'_> {
             Event::UserMessage { .. }
             | Event::SessionUpdate { .. }
             | Event::SecretAnswered { .. } => {
-                let text = ev.input().expect("an input");
+                let text = ev.as_message();
                 if self.turn.is_none() {
                     self.queue.push_back((id, text));
                     return;
                 }
                 info!("input (steers the turn)");
                 let id = self.session.publish(&Event::Steered { input: id }).await;
-                self.history
-                    .push(&id, &Event::UserMessage { text, via: None });
+                self.history.push(&id, &text);
                 if let Some(t) = &mut self.turn {
                     t.steered = true;
                 }
@@ -472,10 +471,9 @@ impl Run<'_> {
         info!("input (starts a turn)");
         let id = self.session.publish(&Event::TurnStarted { input }).await;
         if self.title.is_none() {
-            self.name(&text);
+            self.name(&text.input().unwrap());
         }
-        self.history
-            .push(&id, &Event::UserMessage { text, via: None });
+        self.history.push(&id, &text);
         self.turn = Some(Turn {
             id,
             token: CancellationToken::new(),
@@ -1278,6 +1276,7 @@ mod tests {
         async fn send(&self, text: &str) {
             let ev = Event::UserMessage {
                 text: text.into(),
+                attachments: vec![],
                 via: None,
             };
             self.tx.send((format!("in-{text}"), ev)).await.unwrap();
@@ -2192,6 +2191,7 @@ mod tests {
     fn logged_user(text: &str) -> Event {
         Event::UserMessage {
             text: text.into(),
+            attachments: vec![],
             via: None,
         }
     }

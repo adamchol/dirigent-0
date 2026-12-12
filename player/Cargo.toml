@@ -39,6 +39,7 @@ html5ever = "0.40"
 markup5ever_rcdom = "0.40"
 htmd = { version = "0.7", default-features = false, features = ["rcdom"] }
 tempfile = "3"
+base64 = "0.22"
 
 [dev-dependencies]
 http = "1"
