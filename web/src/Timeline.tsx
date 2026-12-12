@@ -43,6 +43,7 @@ import type { Item, Streamed, Tone, Usage } from "./events.ts";
 import type { Request } from "./Secrets.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { describe, ToolDetail } from "./Tools.tsx";
+import { Gallery } from "./Attachments.tsx";
 
 type Step = Extract<Item, { t: "thinking" | "tool" }>;
 
@@ -222,6 +223,8 @@ function Entry(props: {
 }) {
   const b = props.block;
   switch (b.t) {
+    case "shared":
+      return <Gallery files={b.attachments} />;
     case "user": {
       const sending = props.sending.has(b.key);
       return (
@@ -255,9 +258,10 @@ function Entry(props: {
                 time(b.ts)
               )}
             </MessageHeader>
-            <Bubble variant="muted" className="w-full max-w-full">
+            <Gallery files={b.attachments} />
+            {b.text && <Bubble variant="muted" className="w-full max-w-full">
               <BubbleContent className="w-full rounded-md px-3 py-2 whitespace-pre-wrap text-strong">{b.text}</BubbleContent>
-            </Bubble>
+            </Bubble>}
           </MessageContent>
         </Message>
       );
@@ -352,6 +356,7 @@ function Tool({ step, running }: { step: Extract<Step, { t: "tool" }>; running: 
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="text-foreground">
         {/* rendered only opened: highlighting a long file costs */}
+        {open && <Gallery files={step.result?.attachments} />}
         {open && <ToolDetail name={step.name} input={step.input} result={step.result} />}
       </TraceCollapsibleContent>
     </TraceCollapsible>

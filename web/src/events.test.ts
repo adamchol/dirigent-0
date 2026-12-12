@@ -3,6 +3,19 @@ import { expect, test } from "bun:test";
 import { attached, attachedBefore, callStart, contextSize, logStart, PAGE, startup, streamed, timeline, titles, type EventRow } from "./events.ts";
 
 let offset = 0;
+
+test("inspections stay in tools, only successful shares surface in chat", () => {
+  const attachments = [{ sha256: "a".repeat(64), name: "example.png", media_type: "image/png", size: 12 }];
+  const result = (name: string, call_id: string, is_error = false) =>
+    row(call_id, "tool_result", { name, call_id, content: "ok", is_error, meta: { attachments } });
+  const { items } = timeline([
+    row("u", "user_message", { text: "", attachments }), result("Read", "r"),
+    result("ShareFile", "x", true), result("ShareFile", "s"),
+  ], "conversation");
+  expect(items[0]).toMatchObject({ t: "user", attachments });
+  expect(items[1]).toMatchObject({ t: "tool", result: { attachments } });
+  expect(items.filter(i => i.t === "shared")).toEqual([{ t: "shared", key: "shared:s", attachments }]);
+});
 function row(id: string, kind: string, data?: unknown, author = "player:p"): EventRow {
   return {
     session_id: "s",
