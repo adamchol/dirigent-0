@@ -20,6 +20,12 @@ pkgs.testers.runNixOSTest {
         script = lib.mkForce ''
           for tool in curl jq python3 gh git rg gcc make; do command -v "$tool"; done > /tmp/found
           python3 -c 'print("python runs")' >> /tmp/found
+          export AGENT_BROWSER_SOCKET_DIR=/tmp/browser AGENT_BROWSER_SESSION=scratch-test
+          agent-browser open about:blank
+          agent-browser eval 'document.body.innerHTML = "<button>Ready</button>"'
+          agent-browser snapshot -i >> /tmp/found
+          agent-browser screenshot /tmp/screen.png
+          agent-browser close
           nix eval --raw nixpkgs#hello.version > /tmp/eval 2>&1 || echo failed >> /tmp/eval
           mv /tmp/eval /tmp/hello
           sleep infinity
@@ -45,6 +51,8 @@ pkgs.testers.runNixOSTest {
     for tool in ["curl", "jq", "python3", "gh", "git", "rg", "gcc", "make"]:
         assert f"/run/current-system/sw/bin/{tool}\n" in found, f"{tool} isn't the system's"
     assert "python runs" in found
+    assert 'button "Ready"' in found
+    machine.succeed("test -s /tmp/screen.png")
     hello = machine.succeed("cat /tmp/hello")
     assert hello[0].isdigit() and "failed" not in hello, hello
 

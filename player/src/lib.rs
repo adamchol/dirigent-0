@@ -328,6 +328,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
         });
     }
+    // Keep scratch (including the browser socket) through cleanup even on lease loss.
+    let mut scratch_dir = None;
     let run = async {
         // the spec's, which the lease came with, then as control switches them
         let models = Models {
@@ -345,10 +347,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .await?;
         let mirror: Option<&'static Mutex<Mirror>> =
             mirror.map(|m| &*Box::leak(Box::new(Mutex::new(m))));
-        let scratch_dir = tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix("scratch-")
             .tempdir_in(state.canonicalize()?)?;
-        let scratch: &'static Path = Box::leak(scratch_dir.path().to_path_buf().into_boxed_path());
+        let scratch: &'static Path = Box::leak(dir.path().to_path_buf().into_boxed_path());
+        scratch_dir = Some(dir);
         let memory = if matches!(spec.part, Part::Coder) {
             let events = session.memory().await?;
             match memory::Memory::open(&state, events).await {
@@ -429,6 +432,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         r = run => Some(r),
         _ = lease.lost() => None,
     };
+    if let Some(dir) = scratch_dir {
+        tools::bash::close_browser(dir.path()).await;
+    }
     if let Some(hook) = hook {
         hook.end().await;
     }
