@@ -109,6 +109,7 @@ checkpoints:
     # host:port; empty with garage.enabled
     endpoint: ""
     bucket: dirigent-workspaces
+    region: us-east-1 # signing region for session attachments
     tls: true
     # a Secret with `accessKey` and `secretKey`
     existingSecret: ""

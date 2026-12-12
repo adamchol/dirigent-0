@@ -70,6 +70,7 @@ pub struct PruneArgs {
 
 /// What removes deleted sessions' events and checkpoints.
 pub struct Pruner {
+    pub attachments: Option<crate::attachments::Storage>,
     clickhouse: ClickHouse,
     kopia: Option<Kopia>,
     /// How long after its marking a session's events are deleted ([`SETTLED`]).
@@ -90,6 +91,7 @@ impl Pruner {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("dirigent-control-kopia"));
         Some(Pruner {
+            attachments: crate::attachments::Storage::configured(),
             clickhouse: ClickHouse {
                 http: reqwest::Client::new(),
                 url,
@@ -169,6 +171,9 @@ async fn prune_one(
     if left > 0 {
         info!(session = %session, left, "events came after the deletion; deleting again");
         return Ok(false);
+    }
+    if let Some(s) = &pruner.attachments {
+        s.forget(session).await.context("its attachments")?;
     }
     store.deleted(session).await.context("its row")?;
     Ok(true)
