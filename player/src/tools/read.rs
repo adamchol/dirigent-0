@@ -55,11 +55,17 @@ impl Tool for Read {
         if meta.is_dir() {
             return ToolOutput::error("EISDIR: illegal operation on a directory, read");
         }
-        if meta.len() > MAX_BYTES {
+        // WebFetch can leave 10 MiB documents, plus Markdown link expansion.
+        let max = if ctx.scratch.is_some_and(|p| path.starts_with(p)) {
+            32 * 1024 * 1024
+        } else {
+            MAX_BYTES
+        };
+        if meta.len() > max {
             return ToolOutput::error(format!(
-                "File is too large to read ({} bytes, max {} bytes). Use offset and limit, or Grep for the part you need.",
+                "File is too large to read ({} bytes, max {} bytes). Use Grep for the part you need.",
                 meta.len(),
-                MAX_BYTES
+                max
             ));
         }
         let bytes = match tokio::fs::read(&path).await {
@@ -76,17 +82,15 @@ impl Tool for Read {
             return ToolOutput::error("Cannot read binary file.");
         }
         let text = String::from_utf8_lossy(&bytes);
-        let all: Vec<&str> = text.lines().collect();
-        let total = all.len();
+        let total = text.lines().count();
         if offset > total {
             return ToolOutput::error(format!(
                 "Offset {offset} is beyond the end of the file ({total} lines)."
             ));
         }
-        let end = (offset - 1 + limit).min(total);
         let mut shown: Vec<String> = Vec::new();
         let mut size = 0;
-        for l in &all[offset - 1..end] {
+        for l in text.lines().skip(offset - 1).take(limit) {
             let line = if l.chars().count() > MAX_LINE_CHARS {
                 let cut = floor_char_boundary(l, MAX_LINE_CHARS);
                 format!("{}…", &l[..cut])
