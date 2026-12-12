@@ -63,6 +63,10 @@ fn flatten(m: &Message) -> String {
         .filter_map(|b| match b {
             ContentBlock::Text { text } => Some(format!("[{role}] {text}")),
             ContentBlock::Thinking { .. } => None,
+            ContentBlock::Image { file, .. } => Some(format!(
+                "[image {:?} attachment_id: {}]",
+                file.name, file.sha256
+            )),
             ContentBlock::ToolCall { name, input, .. } => {
                 Some(format!("[tool call {name}] {}", clip(&input.to_string())))
             }

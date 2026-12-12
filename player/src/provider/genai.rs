@@ -353,6 +353,27 @@ fn to_chat_messages(msg: &Message, openai: bool) -> Vec<ChatMessage> {
                         results.push(ToolResponse::new(call_id.clone(), content));
                     }
                     ContentBlock::Text { text } => parts.push(ContentPart::Text(text.clone())),
+                    ContentBlock::Image { file, data } => {
+                        let state = if data.is_some() {
+                            ""
+                        } else {
+                            "; not in visual context, reopen with ViewImage"
+                        };
+                        parts.push(ContentPart::Text(format!(
+                            "[Image {:?}, {}×{}, attachment_id: {}{state}]",
+                            file.name,
+                            file.width.unwrap_or_default(),
+                            file.height.unwrap_or_default(),
+                            file.sha256
+                        )));
+                        if let Some((mime, base64)) = data {
+                            parts.push(ContentPart::from_binary_base64(
+                                *mime,
+                                base64.to_string(),
+                                None,
+                            ));
+                        }
+                    }
                     // Thinking / ToolCall never appear in user messages.
                     _ => {}
                 }
@@ -393,7 +414,7 @@ fn to_chat_messages(msg: &Message, openai: bool) -> Vec<ChatMessage> {
                             thought_signatures: None,
                         }));
                     }
-                    ContentBlock::ToolResult { .. } => {}
+                    ContentBlock::ToolResult { .. } | ContentBlock::Image { .. } => {}
                 }
             }
             if !parts.is_empty() {
@@ -1559,6 +1580,52 @@ mod tests {
             acc.push(delta?);
         }
         Ok(acc.finish())
+    }
+
+    #[tokio::test]
+    async fn native_images_on_both_wires() {
+        let mut req = plan_request();
+        req.messages[0].content.push(ContentBlock::Image {
+            file: dirigent_protocol::attachment::describe("x.png".into(), b"abc"),
+            data: Some(("image/png", "YWJj".into())),
+        });
+        let api = fake("at-1", None).await;
+        let (tokens, _) = plan(Some("at-1"), Ok("at-1"));
+        let p =
+            GenaiProvider::chatgpt(tokens, format!("{}/v1/", api.url), "session".into()).unwrap();
+        complete(&p, &req).await.unwrap();
+        let body = api.requests.lock().unwrap()[0].1.clone();
+        assert!(body["input"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["type"] == "input_image" && b["image_url"] == "data:image/png;base64,YWJj"));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                tx.send(body).unwrap();
+                axum::http::StatusCode::BAD_REQUEST
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = AnthropicKey::of(dirigent_protocol::control::pb::Tokens {
+            anthropic: Some("mock".into()),
+            ..Default::default()
+        });
+        req.model = "claude-sonnet-4-5".into();
+        let p = GenaiProvider::anthropic(key, Some(url)).unwrap();
+        let _ = complete(&p, &req).await;
+        let body = rx.try_recv().unwrap();
+        assert!(body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["type"] == "image"
+                && b["source"]["data"] == "YWJj"
+                && b["source"]["media_type"] == "image/png"));
     }
 
     #[tokio::test]

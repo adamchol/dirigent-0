@@ -7,6 +7,7 @@
 //! The working directory is the sandbox: every path must be absolute and
 //! resolve inside it, and `Bash` runs there.
 
+pub mod attachments;
 pub mod bash;
 pub mod edit;
 mod fetch;
@@ -87,6 +88,7 @@ pub struct ToolCtx {
     pub memory: Option<&'static Path>,
     /// The session's secrets, for the environment of the processes tools start.
     pub secrets: Secrets,
+    pub attachments: Option<Arc<attachments::Client>>,
     reads: Mutex<HashMap<PathBuf, ReadRecord>>,
 }
 
@@ -95,6 +97,7 @@ impl ToolCtx {
     pub fn new(workdir: &'static Path, secrets: Secrets) -> Self {
         ToolCtx {
             workdir,
+            attachments: None,
             scratch: None,
             memory: None,
             secrets,
@@ -193,6 +196,7 @@ fn canonicalize_prefix(p: &Path) -> std::io::Result<PathBuf> {
 // ---------------------------------------------------------------------------
 
 pub struct Registry {
+    pub attachments: Option<Arc<attachments::Client>>,
     tools: Vec<Arc<dyn Tool>>,
     specs: Vec<ToolSpec>,
 }
@@ -201,7 +205,11 @@ impl Registry {
     pub fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
         // Built once: the tool array must be byte-stable across calls for caching.
         let specs = tools.iter().map(|t| t.spec()).collect();
-        Registry { tools, specs }
+        Registry {
+            tools,
+            specs,
+            attachments: None,
+        }
     }
 
     pub fn default_set() -> Self {

@@ -158,6 +158,12 @@ impl Agent {
         let mut settings = self.models.settings.clone();
         let model = (self.models.make)(&settings.borrow_and_update())?;
         let mut ctx = ToolCtx::new(self.workdir, self.secrets.clone());
+        ctx.attachments = self.tools.attachments.clone();
+        if let Some(client) = &ctx.attachments {
+            for (_, ev) in &handled {
+                client.observe(ev)
+            }
+        }
         ctx.scratch = self.scratch;
         ctx.memory = self.memory.as_ref().map(|m| m.path);
         let mut run = Run {
@@ -400,6 +406,9 @@ impl Run<'_> {
                 }
                 info!("input (steers the turn)");
                 let id = self.session.publish(&Event::Steered { input: id }).await;
+                if let Some(client) = &self.ctx.attachments {
+                    client.observe(&text)
+                }
                 self.history.push(&id, &text);
                 if let Some(t) = &mut self.turn {
                     t.steered = true;
@@ -472,6 +481,9 @@ impl Run<'_> {
         let id = self.session.publish(&Event::TurnStarted { input }).await;
         if self.title.is_none() {
             self.name(&text.input().unwrap());
+        }
+        if let Some(client) = &self.ctx.attachments {
+            client.observe(&text)
         }
         self.history.push(&id, &text);
         self.turn = Some(Turn {
@@ -647,6 +659,9 @@ impl Run<'_> {
     async fn record(&mut self, ev: &Event) {
         log_event(ev);
         let id = self.session.publish(ev).await;
+        if let Some(client) = &self.ctx.attachments {
+            client.observe(ev)
+        }
         self.history.push(&id, ev);
     }
 
@@ -680,6 +695,7 @@ impl Run<'_> {
             return;
         }
         let mut req = self.request();
+        let attachments = self.ctx.attachments.clone();
         // Request-only background, neither system instructions nor history to summarize.
         if let Some(notes) = &self.memory_index {
             req.messages.insert(
@@ -696,6 +712,9 @@ impl Run<'_> {
             let send = |ev: Event| {
                 let _ = tx.send(ev);
             };
+            if let Some(client) = attachments {
+                tokio::select! {_=token.cancelled()=>return send(Event::ModelCancelled),_=client.prepare(&mut req)=>{}}
+            }
             let delta = |delta: Delta| send(Event::ModelDelta { delta });
             let reply = with_retries(&token, &send, || {
                 stream_reply(&*provider, &req, &token, &delta)
@@ -732,12 +751,16 @@ impl Run<'_> {
             return;
         };
         info!(dropped, "compacting the context");
-        let base = self.request();
+        let mut base = self.request();
+        let attachments = self.ctx.attachments.clone();
         let provider = self.model.provider.clone();
         tokio::spawn(async move {
             let send = |ev: Event| {
                 let _ = tx.send(ev);
             };
+            if let Some(client) = attachments {
+                tokio::select! {_=token.cancelled()=>return send(Event::ModelCancelled),_=client.prepare(&mut base)=>{}}
+            }
             let summarize = |req: Request| {
                 let (provider, token, send) = (&provider, &token, &send);
                 async move {
@@ -772,7 +795,15 @@ impl Run<'_> {
     fn request(&self) -> Request {
         Request {
             model: self.model.settings.model.clone(),
-            system: Some(self.agent.system.to_string()),
+            system: Some(if self.agent.tools.get("ShareFile").is_some() {
+                let view = match self.model.settings.provider {
+                    dirigent_protocol::control::Provider::Anthropic => "Read",
+                    dirigent_protocol::control::Provider::Chatgpt => "ViewImage",
+                };
+                format!("{}\nPrefer {view} to inspect local images. Use ViewImage with an attachment_id to reopen images. Only ShareFile presents selected results prominently in chat. Check for sensitive content first: attachments, including inspected images, persist for all session viewers.",self.agent.system)
+            } else {
+                self.agent.system.to_string()
+            }),
             messages: self.history.messages(),
             tools: self.agent.tools.specs().to_vec(),
             effort: self.model.settings.effort,

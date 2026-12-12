@@ -1,4 +1,4 @@
-The conversation so far is about to be compacted: your reply will replace it, and only its most recent part will be kept as it is after your reply. Write a summary that lets you carry on the work without the earlier conversation. Do not call any tools; reply with the summary only.
+The conversation so far is about to be compacted: your reply will replace it, and only its most recent part will be kept as it is after your reply. Write a summary that lets you carry on the work without the earlier conversation. Preserve relevant attachment IDs, filenames and visual observations so images can be reopened. Do not call any tools; reply with the summary only.
 
 Leave these instructions and the compaction itself out of the summary: the work goes on after it as if the conversation had not been interrupted.
 

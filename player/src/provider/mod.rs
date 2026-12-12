@@ -159,6 +159,7 @@ impl Accumulator {
                             input.to_string()
                         },
                     },
+                    ContentBlock::Image { .. } => return,
                     other @ ContentBlock::ToolResult { .. } => Partial::ToolResult(other),
                 };
                 self.blocks.insert(index, partial);
