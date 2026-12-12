@@ -2,6 +2,13 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.21 (2026-12-12)
+
+### Added
+- Paste, drop or pick up to eight PNG, JPEG or WebP images per message in the web app. Coders can inspect images with `Read` or `ViewImage` and find earlier attachments with `ListAttachments`, even after compaction.
+- Coders can deliver images and other files with `ShareFile`. Session viewers can browse images and download originals. Attachments are stored once per session by content hash in Garage or S3.
+- Player VMs include `agent-browser` 0.45.0 and headless Chromium for testing local web apps. Each player gets its own browser session on demand, with screenshots and downloads in scratch.
+
 ## 0.1.20 (2026-12-12)
 
 ### Added
