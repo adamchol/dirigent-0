@@ -65,6 +65,7 @@ pub struct Agent {
     pub models: Models,
     pub tools: Arc<Registry>,
     pub workdir: &'static Path,
+    pub scratch: Option<&'static Path>,
     /// Where the workspace is snapshotted after every turn; none, it isn't.
     pub checkpoints: Option<&'static Checkpoints>,
     /// Where the workspace is mirrored after every tool call that may change it; none, it isn't.
@@ -155,13 +156,15 @@ impl Agent {
         });
         let mut settings = self.models.settings.clone();
         let model = (self.models.make)(&settings.borrow_and_update())?;
+        let mut ctx = ToolCtx::new(self.workdir, self.secrets.clone());
+        ctx.scratch = self.scratch;
         let mut run = Run {
             agent: self,
             session,
             model,
             history: History::from_events(&handled),
             fixed: (self.system.len() + tools) as u64 / CHARS_PER_TOKEN,
-            ctx: Arc::new(ToolCtx::new(self.workdir, self.secrets.clone())),
+            ctx: Arc::new(ctx),
             turn: None,
             queue: fold.queued().iter().cloned().collect(),
             tx,
@@ -1210,6 +1213,7 @@ mod tests {
             workdir,
             checkpoints,
             mirror: None,
+            scratch: None,
             secrets,
         };
         let (tx, inbox) = mpsc::channel(8);

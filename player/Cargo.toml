@@ -32,9 +32,9 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 http = "1"
 # a fake of OpenAI's Responses API (provider::genai's tests)
 axum = "0.8"

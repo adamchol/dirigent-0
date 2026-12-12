@@ -74,6 +74,9 @@ impl Tool for Bash {
             }
         }
         cmd.envs(ctx.secrets.env());
+        if let Some(path) = ctx.scratch {
+            cmd.env("DIRIGENT_SCRATCH", path);
+        }
         cmd.arg("-c")
             .arg(&command)
             .current_dir(ctx.workdir)
@@ -213,6 +216,25 @@ mod tests {
 
     async fn bash(ctx: &ToolCtx, input: Value) -> ToolOutput {
         Bash.call(input, ctx, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn scratch_is_shared_with_file_tools_but_not_its_parent() {
+        let (_d, mut ctx) = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path: &'static std::path::Path =
+            Box::leak(dir.path().canonicalize().unwrap().into_boxed_path());
+        ctx.scratch = Some(path);
+        let out = bash(&ctx, json!({"command": "touch \"$DIRIGENT_SCRATCH/test\""})).await;
+        assert!(!out.is_error);
+        assert!(ctx
+            .resolve(path.join("test").to_str().unwrap())
+            .unwrap()
+            .exists());
+        std::os::unix::fs::symlink(path.join("../missing"), path.join("escape")).unwrap();
+        assert!(ctx.resolve(path.join("escape").to_str().unwrap()).is_err());
+        drop(dir);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

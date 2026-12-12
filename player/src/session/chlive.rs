@@ -381,6 +381,7 @@ mod e2e {
             workdir,
             checkpoints: Some(checkpoints),
             mirror: None,
+            scratch: None,
             secrets: Secrets::new(lease.tokens()),
         };
         let mirror = state.path().join("sync");
