@@ -28,6 +28,45 @@ fn passed_on(key: &str) -> bool {
     PASSED_ON.contains(&key) || key.starts_with("LC_")
 }
 
+// One default daemon across fresh shells, never a host's default session.
+fn browser_env(cmd: &mut Command, scratch: &std::path::Path) {
+    cmd.env("AGENT_BROWSER_SESSION", scratch.file_name().unwrap())
+        .env("AGENT_BROWSER_SOCKET_DIR", scratch.join("browser"))
+        .env("AGENT_BROWSER_SCREENSHOT_DIR", scratch)
+        .env("AGENT_BROWSER_DOWNLOAD_PATH", scratch);
+}
+
+pub(crate) async fn close_browser(scratch: &std::path::Path) {
+    use std::os::unix::fs::FileTypeExt;
+    let mut socket = scratch.join("browser").join(scratch.file_name().unwrap());
+    socket.set_extension("sock");
+    if !socket
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
+    {
+        return;
+    }
+    let mut cmd = Command::new("agent-browser");
+    shell_env(&mut cmd);
+    browser_env(&mut cmd, scratch);
+    cmd.current_dir(scratch)
+        .arg("close")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), cmd.status()).await;
+}
+
+fn shell_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for (key, value) in std::env::vars_os() {
+        if passed_on(&key.to_string_lossy()) {
+            cmd.env(key, value);
+        }
+    }
+}
+
 pub struct Bash;
 
 #[async_trait]
@@ -67,18 +106,14 @@ impl Tool for Bash {
         let mut cmd = Command::new("bash");
         // the player's environment only as far as a shell needs it, and the session's secrets
         // (and git's use of its GitHub token)
-        cmd.env_clear();
-        for (key, value) in std::env::vars_os() {
-            if passed_on(&key.to_string_lossy()) {
-                cmd.env(key, value);
-            }
-        }
+        shell_env(&mut cmd);
         cmd.envs(ctx.secrets.env());
         if let Some(path) = ctx.memory {
             cmd.env("DIRIGENT_MEMORY", path);
         }
         if let Some(path) = ctx.scratch {
             cmd.env("DIRIGENT_SCRATCH", path);
+            browser_env(&mut cmd, path);
         }
         cmd.arg("-c")
             .arg(&command)
@@ -219,6 +254,29 @@ mod tests {
 
     async fn bash(ctx: &ToolCtx, input: Value) -> ToolOutput {
         Bash.call(input, ctx, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn browser_session_follows_the_player_across_shells() {
+        let (_d, mut ctx) = ctx();
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let dir = tempfile::Builder::new()
+                .prefix("scratch-")
+                .tempdir()
+                .unwrap();
+            ctx.scratch = Some(Box::leak(dir.path().to_path_buf().into_boxed_path()));
+            let probe = json!({"command": r#"
+                test "$AGENT_BROWSER_SCREENSHOT_DIR" = "$DIRIGENT_SCRATCH" &&
+                test "$AGENT_BROWSER_DOWNLOAD_PATH" = "$DIRIGENT_SCRATCH" &&
+                test "$AGENT_BROWSER_SOCKET_DIR" = "$DIRIGENT_SCRATCH/browser" &&
+                echo "$AGENT_BROWSER_SESSION""#});
+            let first = bash(&ctx, probe.clone()).await;
+            assert!(!first.is_error);
+            assert_ne!(first.content, previous);
+            assert_eq!(first.content, bash(&ctx, probe).await.content);
+            previous = first.content;
+        }
     }
 
     #[tokio::test]

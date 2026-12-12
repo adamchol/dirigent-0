@@ -266,6 +266,17 @@ in
     '';
   };
 
+  environment.systemPackages = [ (import ./browser.nix { inherit pkgs; }) ];
+  fonts = {
+    fontconfig.enable = true;
+    packages = with pkgs; [
+      noto-fonts
+      noto-fonts-cjk-sans
+      noto-fonts-color-emoji
+      liberation_ttf
+    ];
+  };
+
   systemd.services.player = {
     description = "dirigent's player";
     wantedBy = [ "multi-user.target" ];
