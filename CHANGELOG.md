@@ -2,6 +2,16 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.20 (2026-12-12)
+
+### Added
+- Coders have disposable scratch space and session notes outside the workspace. Notes follow the session between players through independent `memory_changed` bundles; `MEMORY.md` reloads after compaction.
+- `WebFetch` reads public web documents without a browser or API key. The player keeps the original response and HTML's Markdown conversion in scratch for further reading.
+- Optional `WebSearch` through Brave Search. Set `search.brave.existingSecret` to a Secret with the API token under `apiKey`; only control receives it.
+
+### Fixed
+- Web sign-ins renew without Postgres reporting ambiguous duration arithmetic.
+
 ## 0.1.19 (2026-12-01)
 
 ### Added
