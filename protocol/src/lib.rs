@@ -13,6 +13,12 @@ pub mod attachment;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
+    /// Request only. Events carry the reference on the input or tool result instead.
+    #[serde(skip)]
+    Image {
+        file: attachment::Attachment,
+        data: Option<(&'static str, std::sync::Arc<str>)>,
+    },
     Text {
         text: String,
     },

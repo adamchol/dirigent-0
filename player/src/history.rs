@@ -60,38 +60,38 @@ impl Files {
 pub enum Entry {
     User {
         text: String,
+        images: Vec<dirigent_protocol::attachment::Attachment>,
     },
     /// From the player, for the model to know: joins the next user message, without starting a
     /// turn.
-    Note {
-        text: String,
-    },
+    Note { text: String },
     Assistant {
         content: Vec<ContentBlock>,
         usage: Usage,
     },
     ToolResult {
+        images: Vec<dirigent_protocol::attachment::Attachment>,
         call_id: String,
         content: String,
         is_error: bool,
     },
     /// Turn boundary: decides whether a later user message starts a turn or
     /// steers one, and carries the interrupt marker.
-    TurnEnded {
-        aborted: bool,
-    },
+    TurnEnded { aborted: bool },
     /// What a compaction left of the conversation before the entry it kept from.
-    Summary {
-        text: String,
-        files: Files,
-    },
+    Summary { text: String, files: Files },
 }
 
 impl Entry {
     /// The single conversion from events, used live and on resume.
     pub fn from_event(ev: &Event) -> Option<Entry> {
         match ev {
-            Event::UserMessage { text, .. } => Some(Entry::User { text: text.clone() }),
+            Event::UserMessage {
+                text, attachments, ..
+            } => Some(Entry::User {
+                text: text.clone(),
+                images: attachments.iter().take(8).cloned().collect(),
+            }),
             Event::AssistantMessage { content, usage, .. } => Some(Entry::Assistant {
                 content: content.clone(),
                 usage: *usage,
@@ -100,8 +100,14 @@ impl Entry {
                 call_id,
                 content,
                 is_error,
-                ..
+                name,
+                meta,
             } => Some(Entry::ToolResult {
+                images: if !is_error && matches!(name.as_str(), "Read" | "ViewImage") {
+                    serde_json::from_value(meta["attachments"].clone()).unwrap_or_default()
+                } else {
+                    vec![]
+                },
                 call_id: call_id.clone(),
                 content: content.clone(),
                 is_error: *is_error,
@@ -167,7 +173,10 @@ impl Entry {
     /// The size of what the model sees of it.
     fn chars(&self) -> u64 {
         let n = match self {
-            Entry::User { text } | Entry::Note { text } => text.len(),
+            Entry::User { text, images } => {
+                text.len() + images.len() * 3200 * CHARS_PER_TOKEN as usize
+            }
+            Entry::Note { text } => text.len(),
             Entry::Assistant { content, .. } => content
                 .iter()
                 .map(|b| match b {
@@ -176,9 +185,12 @@ impl Entry {
                         name.len() + input.to_string().len()
                     }
                     ContentBlock::ToolResult { content, .. } => content.len(),
+                    ContentBlock::Image { .. } => 0,
                 })
                 .sum(),
-            Entry::ToolResult { content, .. } => content.len(),
+            Entry::ToolResult {
+                content, images, ..
+            } => content.len() + images.len() * 3200 * CHARS_PER_TOKEN as usize,
             Entry::TurnEnded { aborted } => {
                 if *aborted {
                     ABORT_MARKER.len()
@@ -327,8 +339,9 @@ impl History {
     pub fn messages(&self) -> Vec<Message> {
         let mut out: Vec<Message> = Vec::new();
         let mut results: Vec<ContentBlock> = Vec::new();
-        let mut texts: Vec<String> = Vec::new();
-        let mut held: Vec<String> = Vec::new();
+        let mut texts: Vec<ContentBlock> = Vec::new();
+        let mut held: Vec<ContentBlock> = Vec::new();
+        let image = |file| ContentBlock::Image { file, data: None };
         let mut calls: Vec<String> = Vec::new();
         let mut in_turn = false;
         let mut calling = false;
@@ -336,18 +349,28 @@ impl History {
         for (i, (_, entry)) in self.entries.iter().enumerate() {
             match entry {
                 Entry::Summary { text, files } => {
-                    texts.push(render_summary(text, files));
+                    texts.push(ContentBlock::Text {
+                        text: render_summary(text, files),
+                    });
                     in_turn = matches!(self.entries.get(i + 1), Some((_, Entry::Assistant { .. })));
                     calling = in_turn;
                 }
-                Entry::User { text } if !in_turn => {
-                    in_turn = true;
-                    calling = true;
-                    texts.push(text.clone());
+                Entry::User { text, images } => {
+                    let target = if in_turn && calling {
+                        &mut held
+                    } else {
+                        &mut texts
+                    };
+                    if !in_turn {
+                        in_turn = true;
+                        calling = true;
+                    }
+                    target.extend(images.iter().cloned().map(image));
+                    if !text.is_empty() || images.is_empty() {
+                        target.push(ContentBlock::Text { text: text.clone() })
+                    }
                 }
-                Entry::User { text } if calling => held.push(text.clone()),
-                Entry::User { text } => texts.push(text.clone()),
-                Entry::Note { text } => texts.push(text.clone()),
+                Entry::Note { text } => texts.push(ContentBlock::Text { text: text.clone() }),
                 Entry::Assistant { content, .. } => {
                     flush(&mut out, &mut results, &mut texts, &calls);
                     calls = content
@@ -366,7 +389,9 @@ impl History {
                     call_id,
                     content,
                     is_error,
+                    images,
                 } => {
+                    texts.extend(images.iter().cloned().map(image));
                     results.push(ContentBlock::ToolResult {
                         call_id: call_id.clone(),
                         content: content.clone(),
@@ -392,7 +417,9 @@ impl History {
                     }
                     texts.append(&mut held);
                     if *aborted {
-                        texts.push(ABORT_MARKER.into());
+                        texts.push(ContentBlock::Text {
+                            text: ABORT_MARKER.into(),
+                        });
                     }
                 }
             }
@@ -443,7 +470,7 @@ fn render_summary(text: &str, files: &Files) -> String {
 fn flush(
     out: &mut Vec<Message>,
     results: &mut Vec<ContentBlock>,
-    texts: &mut Vec<String>,
+    texts: &mut Vec<ContentBlock>,
     calls: &[String],
 ) {
     let mut content: Vec<ContentBlock> = Vec::new();
@@ -456,7 +483,7 @@ fn flush(
         }
     }
     content.append(results);
-    content.extend(texts.drain(..).map(|text| ContentBlock::Text { text }));
+    content.append(texts);
     if !content.is_empty() {
         out.push(Message {
             role: Role::User,
@@ -497,6 +524,41 @@ mod tests {
             attachments: vec![],
             via: None,
         }
+    }
+
+    #[test]
+    fn visual_history_keeps_versions_and_does_not_repeat_shares() {
+        let file = |bytes: &[u8]| dirigent_protocol::attachment::describe("same.png".into(), bytes);
+        let (a, b) = (file(b"before"), file(b"after"));
+        let result =
+            |name: &str, f: &dirigent_protocol::attachment::Attachment| Event::ToolResult {
+                call_id: name.into(),
+                name: name.into(),
+                content: name.into(),
+                is_error: false,
+                meta: json!({"attachments":[f]}),
+            };
+        let mut h = History::default();
+        h.push(
+            "m",
+            &Event::UserMessage {
+                text: String::new(),
+                attachments: vec![a.clone()],
+                via: None,
+            },
+        );
+        h.push("r", &result("Read", &b));
+        h.push("s", &result("ShareFile", &a));
+        let images = h
+            .messages()
+            .into_iter()
+            .flat_map(|m| m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Image { file, .. } => Some(file),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(images, [a, b]);
     }
 
     fn interrupt() -> Event {
@@ -692,7 +754,13 @@ mod tests {
         assert_eq!(
             history(&events).entries,
             vec![
-                ("e0".into(), Entry::User { text: "a".into() }),
+                (
+                    "e0".into(),
+                    Entry::User {
+                        text: "a".into(),
+                        images: vec![]
+                    }
+                ),
                 ("e6".into(), Entry::TurnEnded { aborted: false })
             ]
         );

@@ -239,6 +239,7 @@ fn strings(event: &mut Event, f: &mut dyn FnMut(&mut String)) {
                     ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => f(text),
                     ContentBlock::ToolCall { input, .. } => json(input, f),
                     ContentBlock::ToolResult { content, .. } => f(content),
+                    ContentBlock::Image { .. } => unreachable!("request-only block"),
                 }
             }
         }
@@ -609,6 +610,7 @@ pub(crate) mod tests {
                             ContentBlock::Thinking { text, .. } => format!("thinking:{text}"),
                             ContentBlock::ToolCall { id, name, .. } => format!("call:{name}:{id}"),
                             ContentBlock::ToolResult { call_id, .. } => format!("result:{call_id}"),
+                            ContentBlock::Image { .. } => unreachable!("request-only block"),
                         })
                         .collect();
                     format!("reply:{stop_reason:?}:[{}]", blocks.join(","))

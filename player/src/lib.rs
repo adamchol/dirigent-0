@@ -395,7 +395,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         let agent = Agent {
             system,
             models,
-            tools: Arc::new(tools),
+            tools: Arc::new(tools.with_attachments(
+                &cli.control_http,
+                lease.tokens(),
+                matches!(spec.part, Part::Coder),
+            )?),
             workdir,
             checkpoints,
             mirror,

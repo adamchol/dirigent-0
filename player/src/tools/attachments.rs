@@ -1,0 +1,433 @@
+//! Session-scoped originals in control; only derived visual inputs in this player's cache.
+use super::{opt_str, Registry, Tool, ToolCtx, ToolOutput};
+use crate::provider::{Request, ToolSpec};
+use anyhow::{anyhow, ensure, Result};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use dirigent_protocol::{
+    attachment::{self, Attachment, FILE_LIMIT, IMAGE_LIMIT},
+    control::pb,
+    ContentBlock, Event,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, sync::watch};
+use tokio_util::sync::CancellationToken;
+
+type Visual = (&'static str, Arc<str>);
+pub struct Client {
+    url: String,
+    http: reqwest::Client,
+    tokens: watch::Receiver<pb::Tokens>,
+    // Rebuilt from handled inputs and successful tool events, not summaries.
+    files: Mutex<Vec<Attachment>>,
+    cache: tokio::sync::Mutex<VecDeque<(String, Visual)>>,
+    local: bool,
+}
+impl Registry {
+    pub fn with_attachments(
+        mut self,
+        control: &str,
+        tokens: watch::Receiver<pb::Tokens>,
+        local: bool,
+    ) -> Result<Self> {
+        self.attachments = Some(Arc::new(Client {
+            url: format!("{}/attachments", control.trim_end_matches('/')),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(100))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            tokens,
+            files: Mutex::default(),
+            cache: Default::default(),
+            local,
+        }));
+        for tool in [Action::View, Action::List, Action::Share] {
+            if !local && matches!(tool, Action::Share) {
+                continue;
+            }
+            self.specs.push(tool.spec());
+            self.tools.push(Arc::new(tool));
+        }
+        Ok(self)
+    }
+}
+
+pub async fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        tokio::fs::metadata(path).await?.is_file(),
+        "Expected a regular file"
+    );
+    let f = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await?;
+    let meta = f.metadata().await?;
+    ensure!(
+        meta.is_file() && meta.len() <= limit as u64,
+        "Expected a regular file no larger than {limit} bytes"
+    );
+    let mut bytes = Vec::new();
+    f.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() <= limit, "File too large");
+    Ok(bytes)
+}
+
+impl Client {
+    pub fn observe(&self, event: &Event) {
+        let refs = match event {
+            Event::UserMessage { attachments, .. } => attachments.clone(),
+            Event::ToolResult {
+                meta,
+                is_error: false,
+                name,
+                ..
+            } if matches!(name.as_str(), "Read" | "ViewImage" | "ShareFile") => {
+                serde_json::from_value(meta["attachments"].clone()).unwrap_or_default()
+            }
+            _ => return,
+        };
+        let mut files = self.files.lock().unwrap();
+        for file in refs
+            .into_iter()
+            .take(8)
+            .filter(|a| attachment::valid(&a.sha256))
+        {
+            if !files.contains(&file) {
+                files.push(file)
+            }
+        }
+    }
+    fn token(&self) -> String {
+        self.tokens.borrow().player.clone()
+    }
+    async fn upload(
+        &self,
+        ctx: &ToolCtx,
+        path: &Path,
+        bytes: Vec<u8>,
+        inspect: bool,
+    ) -> Result<Attachment> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("Invalid filename"))?;
+        if inspect {
+            ensure!(
+                bytes.len() <= IMAGE_LIMIT && attachment::format(&bytes).is_some(),
+                "Expected a PNG, JPEG or WebP up to 10 MiB"
+            )
+        }
+        ensure!(
+            ctx.secrets.redact(name) == name
+                && !ctx
+                    .secrets
+                    .current()
+                    .values()
+                    .any(|v| !v.is_empty() && bytes.windows(v.len()).any(|w| w == v.as_bytes())),
+            "File contains a session secret"
+        );
+        let hash = attachment::digest(&bytes);
+        let mut url = url::Url::parse(&self.url)?;
+        url.query_pairs_mut().append_pair("name", name);
+        let result = self
+            .http
+            .post(url)
+            .bearer_auth(self.token())
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| anyhow!("Could not upload file"))?;
+        ensure!(
+            result.status().is_success(),
+            "Attachment upload failed: {}",
+            result.status()
+        );
+        let file: Attachment = result
+            .json()
+            .await
+            .map_err(|_| anyhow!("Invalid upload response"))?;
+        ensure!(file.sha256 == hash, "Attachment integrity check failed");
+        if inspect {
+            ensure!(file.width.is_some(), "Invalid, animated or oversized image");
+            ctx.record_read(path)
+        }
+        Ok(file)
+    }
+    pub async fn inspect(&self, ctx: &ToolCtx, path: &Path, bytes: Vec<u8>) -> ToolOutput {
+        match self.upload(ctx, path, bytes, true).await {
+            Ok(f) => output(vec![f], false),
+            Err(e) => ToolOutput::error(e.to_string()),
+        }
+    }
+    async fn visual(&self, hash: &str) -> Result<Visual> {
+        ensure!(attachment::valid(hash), "Invalid attachment ID");
+        let mut cache = self.cache.lock().await;
+        if let Some((_, data)) = cache.iter().find(|(id, _)| id == hash) {
+            return Ok(data.clone());
+        }
+        let response = self
+            .http
+            .get(format!("{}/{hash}", self.url))
+            .bearer_auth(self.token())
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = response.bytes().await?;
+        ensure!(
+            bytes.len() <= IMAGE_LIMIT && attachment::digest(&bytes) == hash,
+            "Invalid image bytes"
+        );
+        let data: Visual = tokio::task::spawn_blocking(move || {
+            attachment::visual(&bytes).map(|(mime, b)| (mime, STANDARD.encode(b).into()))
+        })
+        .await?
+        .ok_or_else(|| anyhow!("Invalid image"))?;
+        cache.push_back((hash.to_owned(), data.clone()));
+        if cache.len() > 12 {
+            cache.pop_front();
+        }
+        Ok(data)
+    }
+    /// Drop four at a time; even immediately after eviction the last eight fit.
+    pub async fn prepare(&self, req: &mut Request) {
+        let count = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::Image { .. }))
+            .count();
+        let mut skip = count.saturating_sub(12).div_ceil(4) * 4;
+        for block in req.messages.iter_mut().flat_map(|m| &mut m.content) {
+            if let ContentBlock::Image { file, data } = block {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                match self.visual(&file.sha256).await {
+                    Ok(v) => *data = Some(v),
+                    Err(_) => {
+                        *block = ContentBlock::Text {
+                            text: format!("[Image unavailable: {:?}, attachment_id: {}. Tell the user; do not infer its contents.]", file.name, file.sha256),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    async fn resolve(&self, input: &Value, ctx: &ToolCtx, inspect: bool) -> Result<Attachment> {
+        let mut f = match (opt_str(input, "file_path"), opt_str(input, "attachment_id")) {
+            (Some(p), None) if self.local => {
+                let path = ctx.resolve(p).map_err(anyhow::Error::msg)?;
+                let bytes = read(&path, if inspect { IMAGE_LIMIT } else { FILE_LIMIT }).await?;
+                self.upload(ctx, &path, bytes, inspect).await?
+            }
+            (None, Some(id)) => {
+                let id = id.strip_prefix("sha256:").unwrap_or(id);
+                let f = self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|f| f.sha256 == id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("Unknown attachment; use ListAttachments"))?;
+                if inspect {
+                    self.visual(id)
+                        .await
+                        .map_err(|_| anyhow!("Image unavailable or unsupported"))?;
+                }
+                f
+            }
+            _ => {
+                return Err(anyhow!(
+                    "Provide exactly one absolute file_path (coder only) or attachment_id"
+                ))
+            }
+        };
+        f.caption = opt_str(input, "caption").map(String::from);
+        Ok(f)
+    }
+}
+fn output(files: Vec<Attachment>, shared: bool) -> ToolOutput {
+    let action = if shared { "Shared" } else { "Inspected" };
+    let summary = files
+        .iter()
+        .map(|f| {
+            format!(
+                "{action} {:?} ({} bytes, attachment_id: {})",
+                f.name, f.size, f.sha256
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    ToolOutput::ok(summary).with_meta(json!({"attachments":files}))
+}
+
+enum Action {
+    View,
+    List,
+    Share,
+}
+impl Action {
+    async fn run(&self, input: Value, ctx: &ToolCtx) -> Result<ToolOutput> {
+        let c = ctx
+            .attachments
+            .as_ref()
+            .ok_or_else(|| anyhow!("Attachment service unavailable"))?;
+        let json = input.to_string();
+        ensure!(
+            ctx.secrets.redact(&json) == json,
+            "Input contains a session secret"
+        );
+        match self {
+            Self::List => {
+                let offset = super::opt_u64(&input, "offset").unwrap_or(0) as usize;
+                let files = c.files.lock().unwrap();
+                let page = files.iter().rev().skip(offset).take(40).collect::<Vec<_>>();
+                Ok(ToolOutput::ok(
+                    json!({"total":files.len(),"files":page}).to_string(),
+                ))
+            }
+            Self::View => Ok(output(vec![c.resolve(&input, ctx, true).await?], false)),
+            Self::Share => {
+                let list = input["files"]
+                    .as_array()
+                    .ok_or_else(|| anyhow!("Expected files"))?;
+                ensure!((1..=8).contains(&list.len()), "Share 1–8 files");
+                let mut files = vec![];
+                for item in list {
+                    files.push(c.resolve(item, ctx, false).await?)
+                }
+                Ok(output(files, true))
+            }
+        }
+    }
+}
+#[async_trait]
+impl Tool for Action {
+    fn spec(&self) -> ToolSpec {
+        let mut source = json!({"type":"object","properties":{"file_path":{"type":"string"},"attachment_id":{"type":"string"}},"additionalProperties":false});
+        let (name, description, input_schema) = match self {
+            Self::View => (
+                "ViewImage",
+                "Inspect a still image by absolute file_path (coder only) or session attachment_id. Supply exactly one. Not a delivery tool.",
+                source,
+            ),
+            Self::List => (
+                "ListAttachments",
+                "Find historical session attachments, newest first. Use sha256 as attachment_id. 40 per page, zero-based offset.",
+                json!({"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
+            ),
+            Self::Share => {
+                source["properties"]["caption"] = json!({"type":"string"});
+                (
+                    "ShareFile",
+                    "Deliver selected files to the user in chat, up to 100 MiB each. For each provide either absolute file_path or an immutable attachment_id, optionally caption. Never share credentials or sensitive screenshots.",
+                    json!({
+                        "type":"object",
+                        "properties":{"files":{"type":"array","minItems":1,"maxItems":8,"items":source}},
+                        "required":["files"],"additionalProperties":false
+                    }),
+                )
+            }
+        };
+        ToolSpec {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+        }
+    }
+    fn read_only(&self) -> bool {
+        !matches!(self, Self::Share)
+    }
+    async fn call(&self, input: Value, ctx: &ToolCtx, cancel: CancellationToken) -> ToolOutput {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ToolOutput::error("Cancelled"),
+            result = self.run(input,ctx) => result.unwrap_or_else(|e|ToolOutput::error(e.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Message;
+    use crate::tools::testing;
+
+    #[tokio::test]
+    async fn retained_ids_survive_eviction_and_reshare_without_reading_a_path() {
+        let (_, tokens) = watch::channel(pb::Tokens::default());
+        let registry = Registry::default_set()
+            .with_attachments("http://127.0.0.1:1", tokens, true)
+            .unwrap();
+        let (_dir, mut ctx) = testing::ctx();
+        ctx.attachments = registry.attachments;
+        let c = ctx.attachments.as_ref().unwrap();
+        let mut msg = Message::user("compare");
+        let mut first = String::new();
+        for n in 0..13u8 {
+            let file = attachment::describe("same.png".into(), &[n]);
+            if n == 0 {
+                first = file.sha256.clone()
+            }
+            c.observe(&Event::UserMessage {
+                text: String::new(),
+                via: None,
+                attachments: vec![file.clone()],
+            });
+            if n >= 4 {
+                c.cache
+                    .lock()
+                    .await
+                    .push_back((file.sha256.clone(), ("image/png", "mock".into())))
+            }
+            msg.content.push(ContentBlock::Image { file, data: None });
+        }
+        let mut req = Request {
+            model: "mock".into(),
+            system: None,
+            messages: vec![msg],
+            tools: vec![],
+            effort: None,
+        };
+        c.prepare(&mut req).await;
+        let blocks = &req.messages[0].content;
+        assert!(blocks[1..5]
+            .iter()
+            .all(|b| matches!(b, ContentBlock::Image { data: None, .. })));
+        assert!(blocks[5..]
+            .iter()
+            .all(|b| matches!(b, ContentBlock::Image { data: Some(_), .. })));
+        let out = Action::Share
+            .run(
+                json!({"files":[{"attachment_id":first,"caption":"Before"}]}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.meta["attachments"][0]["sha256"], first);
+        assert_eq!(out.meta["attachments"][0]["caption"], "Before");
+        assert!(Action::List
+            .run(json!({}), &ctx)
+            .await
+            .unwrap()
+            .content
+            .contains(&first));
+        assert!(Action::Share
+            .run(
+                json!({"files":[{"attachment_id":first,"file_path":"/other"}]}),
+                &ctx
+            )
+            .await
+            .is_err());
+    }
+}

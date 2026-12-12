@@ -17,7 +17,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "Read".into(),
-            description: "Reads a file from the local filesystem. The file_path parameter must be an absolute path. By default it reads up to 2000 lines from the beginning of the file; use offset and limit for long files. Lines longer than 2000 characters are truncated, and output stops at 50KB; the result then says which offset to continue from. Results are returned in cat -n format, with line numbers starting at 1. You must read a file before editing or overwriting it. Reading a directory or a binary file fails. Always prefer this tool over cat, head, tail or sed via Bash.".into(),
+            description: "Reads a file from the local filesystem. The file_path parameter must be an absolute path. By default it reads up to 2000 lines from the beginning of the file; use offset and limit for long files. Lines longer than 2000 characters are truncated, and output stops at 50KB; the result then says which offset to continue from. Results are returned in cat -n format, with line numbers starting at 1. You must read a file before editing or overwriting it. Still PNG, JPEG and WebP files return visual content. Other binary files and directories fail. Always prefer this tool over cat, head, tail or sed via Bash.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -61,17 +61,26 @@ impl Tool for Read {
         } else {
             MAX_BYTES
         };
-        if meta.len() > max {
-            return ToolOutput::error(format!(
-                "File is too large to read ({} bytes, max {} bytes). Use Grep for the part you need.",
-                meta.len(),
-                max
-            ));
-        }
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(b) => b,
-            Err(e) => return ToolOutput::error(format!("Failed to read file: {e}")),
+        let too_large = || {
+            ToolOutput::error(format!("File is too large to read ({} bytes, max {} bytes). Use Grep for the part you need.",meta.len(),max))
         };
+        let cap = max.max(dirigent_protocol::attachment::IMAGE_LIMIT as u64);
+        if meta.len() > cap {
+            return too_large();
+        }
+        let bytes = match super::attachments::read(&path, cap as usize).await {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::error(e.to_string()),
+        };
+        if dirigent_protocol::attachment::format(&bytes).is_some() {
+            let Some(client) = &ctx.attachments else {
+                return ToolOutput::error("Image storage unavailable");
+            };
+            return tokio::select! {_=_cancel.cancelled()=>ToolOutput::error("Cancelled"), out=client.inspect(ctx,&path,bytes)=>out};
+        }
+        if bytes.len() > max as usize {
+            return too_large();
+        }
         if bytes.is_empty() {
             ctx.record_read(&path);
             return ToolOutput::ok(
