@@ -118,8 +118,7 @@ A turn runs model calls and tool calls until the model answers without tools. Wh
 
 Long sessions are compacted before they overflow the model's context window:
 
-- **When**: before a model call whose context would be 85% of the window or more, or right after the
-  provider says the prompt is too long. At most once between two replies.
+- **When**: before a model call whose estimated context reaches 90% of the [working window](sessions.md#model-provider-and-thinking), or right after the provider says the prompt is too long. At most once between two replies. The estimate uses the last measured prompt (including cached tokens) and output, plus new messages and tool results, not the cumulative input across calls.
 - **What's kept**: the most recent part of the conversation, about a tenth of the window (at most
   20,000 tokens), verbatim; never a tool call without its result.
 - **What replaces the rest**: a summary the same model writes, with fixed sections: *Goal* (quoting

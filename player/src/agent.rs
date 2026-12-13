@@ -43,19 +43,38 @@ pub struct Model {
 /// The session's settings as control says them, and what makes a [`Model`] of them.
 pub struct Models {
     pub settings: watch::Receiver<Settings>,
-    #[allow(clippy::type_complexity)]
-    pub make: Box<dyn Fn(&Settings) -> anyhow::Result<Model> + Send + Sync>,
+    pub make: MakeModel,
 }
 
+pub type MakeModel = Box<
+    dyn Fn(Settings) -> futures::future::BoxFuture<'static, anyhow::Result<Model>> + Send + Sync,
+>;
+
 impl Model {
-    /// A call whose context is estimated at this many tokens compacts it first.
+    fn call_info(&self) -> dirigent_protocol::CallInfo {
+        dirigent_protocol::CallInfo {
+            model: self.settings.model.clone(),
+            context_window: self.budget(),
+            compact_at: Some(self.trigger()),
+        }
+    }
+
+    fn budget(&self) -> u64 {
+        self.settings
+            .context_limit
+            .map_or(self.context_window, |n| {
+                self.context_window.min(u64::from(n))
+            })
+    }
+
+    /// Leave room for the reply, tool results and estimation error.
     fn trigger(&self) -> u64 {
-        self.context_window / 100 * 85
+        self.budget() * 9 / 10
     }
 
     /// The tokens a compaction keeps as they are.
     fn keep(&self) -> u64 {
-        (self.context_window / 10).min(20_000)
+        (self.budget() / 10).min(20_000)
     }
 }
 
@@ -158,7 +177,8 @@ impl Agent {
             _ => None,
         });
         let mut settings = self.models.settings.clone();
-        let model = (self.models.make)(&settings.borrow_and_update())?;
+        let initial = settings.borrow_and_update().clone();
+        let model = (self.models.make)(initial).await?;
         let mut ctx = ToolCtx::new(self.workdir, self.secrets.clone());
         ctx.attachments = self.tools.attachments.clone();
         if let Some(client) = &ctx.attachments {
@@ -339,6 +359,7 @@ pub fn close_unfinished(events: &[(String, Event)], interrupt: Option<String>) -
             | Event::ModelDelta { .. }
             | Event::ModelCancelled
             | Event::Error { .. }
+            | Event::CompactionStarted
             | Event::Compacted { .. }
             | Event::CompactionFailed { .. }
             | Event::Titled { .. }
@@ -448,7 +469,18 @@ impl Run<'_> {
         if settings == self.model.settings {
             return;
         }
-        match (self.agent.models.make)(&settings) {
+        // Effort and budget changes don't require another catalog lookup.
+        let next = if settings.provider == self.model.settings.provider
+            && settings.model == self.model.settings.model
+        {
+            Ok(Model {
+                settings: settings.clone(),
+                ..self.model.clone()
+            })
+        } else {
+            (self.agent.models.make)(settings.clone()).await
+        };
+        match next {
             Ok(model) => {
                 info!(
                     ?settings,
@@ -507,7 +539,7 @@ impl Run<'_> {
     /// An outcome of the model or tools tasks.
     async fn handle(&mut self, ev: Event) {
         match &ev {
-            Event::ModelDelta { .. } => {
+            Event::ModelDelta { .. } | Event::CompactionStarted => {
                 if self.turn.is_some() {
                     self.session.publish(&ev).await;
                 }
@@ -732,6 +764,7 @@ impl Run<'_> {
                 )),
             );
         }
+        let call = Some(self.model.call_info());
         let provider = self.model.provider.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -751,6 +784,7 @@ impl Run<'_> {
                     content: c.message.content,
                     stop_reason: c.stop_reason,
                     usage: c.usage,
+                    call,
                 },
                 Ok(None) => Event::ModelCancelled,
                 Err(e) => Event::Error {
@@ -777,8 +811,10 @@ impl Run<'_> {
             return;
         };
         info!(dropped, "compacting the context");
+        let _ = tx.send(Event::CompactionStarted);
         let mut base = self.request();
         let attachments = self.ctx.attachments.clone();
+        let call = Some(self.model.call_info());
         let provider = self.model.provider.clone();
         tokio::spawn(async move {
             let send = |ev: Event| {
@@ -807,6 +843,7 @@ impl Run<'_> {
                         summary,
                         first_kept,
                         usage: c.usage,
+                        call,
                     },
                     Err(message) => Event::CompactionFailed { message },
                 },
@@ -1094,6 +1131,7 @@ fn log_event(ev: &Event) {
         | Event::Steered { .. }
         | Event::ToolResult { .. }
         | Event::ModelDelta { .. }
+        | Event::CompactionStarted
         | Event::Titled { .. }
         | Event::FilesChanged { .. }
         | Event::MemoryChanged { .. }
@@ -1182,6 +1220,7 @@ mod tests {
         Settings {
             model: "mock".into(),
             effort: None,
+            context_limit: None,
             provider: dirigent_protocol::control::Provider::Anthropic,
         }
     }
@@ -1273,24 +1312,31 @@ mod tests {
         let provider = Arc::new(MockProvider::default());
         let published = Arc::new(Mutex::new(Vec::new()));
         let mock = provider.clone();
-        let make = move |s: &Settings| -> anyhow::Result<Model> {
-            if s.model == "broken" {
-                anyhow::bail!("no such model");
-            }
-            Ok(Model {
-                settings: s.clone(),
-                provider: mock.clone(),
-                context_window: if s.model == "small" { SMALL } else { window },
-                title_model: "mock-small".into(),
-                title_effort: None,
+        let make: MakeModel = Box::new(move |settings| {
+            let provider = mock.clone();
+            Box::pin(async move {
+                if settings.model == "broken" {
+                    anyhow::bail!("no such model");
+                }
+                Ok(Model {
+                    context_window: if settings.model == "small" {
+                        SMALL
+                    } else {
+                        window
+                    },
+                    settings,
+                    provider,
+                    title_model: "mock-small".into(),
+                    title_effort: None,
+                })
             })
-        };
+        });
         let (settings, settings_rx) = watch::channel(mock_settings());
         let mut agent = Agent {
             system: "sys",
             models: Models {
                 settings: settings_rx,
-                make: Box::new(make),
+                make,
             },
             tools: Arc::new(Registry::default_set()),
             workdir,
@@ -1454,6 +1500,7 @@ mod tests {
                     ..
                 } => format!("overflow:{message}"),
                 Event::Error { message, .. } => format!("error:{message}"),
+                Event::CompactionStarted => "compacting".into(),
                 Event::Compacted { summary, .. } => format!("compacted:{summary}"),
                 Event::CompactionFailed { message } => format!("compaction-failed:{message}"),
                 Event::TurnEnded { reason, .. } => format!("end:{reason:?}"),
@@ -2276,6 +2323,7 @@ mod tests {
             }],
             stop_reason: StopReason::ToolUse,
             usage: Usage::default(),
+            call: None,
         }
     }
 
@@ -2294,6 +2342,7 @@ mod tests {
             content: vec![ContentBlock::Text { text: text.into() }],
             stop_reason: StopReason::EndTurn,
             usage: Usage::default(),
+            call: None,
         }
     }
 
@@ -2359,6 +2408,7 @@ mod tests {
                     ],
                     stop_reason: StopReason::ToolUse,
                     usage: Usage::default(),
+                    call: None,
                 },
                 logged_result("c1"),
             ]),
@@ -2562,6 +2612,7 @@ mod tests {
         assert_eq!(
             kinds[5..],
             [
+                "compacting",
                 "compacted:## Goal SUMMARY",
                 "assistant:done",
                 "end:Completed"
@@ -2599,7 +2650,26 @@ mod tests {
         assert_eq!(reqs[0].model, "mock");
     }
 
-    /// Compacts at 8.5k tokens and keeps 1k; the window of the model `small` too.
+    #[test]
+    fn context_cap_changes_the_trigger_without_enlarging_the_model_window() {
+        let mut model = Model {
+            settings: mock_settings(),
+            provider: Arc::new(MockProvider::default()),
+            context_window: 1_000_000,
+            title_model: "mock".into(),
+            title_effort: None,
+        };
+        assert_eq!(model.trigger(), 900_000);
+        assert_eq!(model.keep(), 20_000);
+        model.settings.context_limit = Some(400_000);
+        assert_eq!(model.call_info().context_window, 400_000);
+        assert_eq!(model.call_info().compact_at, Some(360_000));
+        model.context_window = 128_000;
+        assert_eq!(model.trigger(), 115_200);
+        assert_eq!(model.keep(), 12_800);
+    }
+
+    /// Compacts at 9k tokens and keeps 1k; the window of the model `small` too.
     const SMALL: u64 = 10_000;
 
     const FIRST: &str = "the first message, which a compaction drops. ";
@@ -2653,6 +2723,7 @@ mod tests {
                 "user:read it",
                 "assistant:+tool",
                 &read,
+                "compacting",
                 "compacted:## Goal SUMMARY",
                 "assistant:done",
                 "end:Completed"
@@ -2702,6 +2773,7 @@ mod tests {
                 "assistant:+tool",
                 &read,
                 "overflow:context window exceeded",
+                "compacting",
                 "compacted:## Goal SUMMARY",
                 "assistant:done",
                 "end:Completed"
@@ -2731,6 +2803,7 @@ mod tests {
                 "assistant:+tool",
                 &read,
                 "overflow:context window exceeded",
+                "compacting",
                 "compacted:## Goal SUMMARY",
                 "error:context window exceeded",
                 "end:Failed"
@@ -2760,6 +2833,7 @@ mod tests {
                 "assistant:+tool",
                 &read,
                 "overflow:context window exceeded",
+                "compacting",
                 "compaction-failed:the summary call asked for tools",
                 "assistant:done",
                 "end:Completed"
@@ -2779,7 +2853,15 @@ mod tests {
             ],
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !h
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::CompactionStarted))
+        {
+            assert!(Instant::now() < deadline, "compaction never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         h.interrupt().await;
         let (kinds, _) = h.finish(2).await;
         assert_eq!(
@@ -2789,6 +2871,7 @@ mod tests {
                 "assistant:+tool",
                 &read,
                 "overflow:context window exceeded",
+                "compacting",
                 "cancelled",
                 "end:Aborted"
             ]
@@ -2810,6 +2893,7 @@ mod tests {
                 summary: "## Goal SUMMARY".into(),
                 first_kept: "t-second".into(),
                 usage: Usage::default(),
+                call: None,
             },
         ]));
         let h = resumed(log);

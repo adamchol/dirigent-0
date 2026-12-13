@@ -24,6 +24,9 @@ pub struct SessionSpec {
     /// `None`: no extended thinking (the least there is, on a model that always thinks).
     #[serde(default = "default_effort")]
     pub effort: Option<Effort>,
+    /// A smaller working window, in tokens. None uses the provider's window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u32>,
     /// Where the workspace's files come from; `None`, an empty workspace.
     #[serde(default)]
     pub source: Option<Source>,
@@ -91,6 +94,7 @@ impl Default for SessionSpec {
         SessionSpec {
             model: default_model(),
             effort: default_effort(),
+            context_limit: None,
             source: None,
             part: Part::Coder,
             provider: Provider::Anthropic,
@@ -108,6 +112,17 @@ pub struct Settings {
     pub effort: Option<Effort>,
     #[serde(default)]
     pub provider: Provider,
+    // Serialize None as null: merging settings into the spec must clear a previous cap.
+    pub context_limit: Option<u32>,
+}
+
+impl Settings {
+    pub fn check_context_limit(&self) -> Result<(), String> {
+        if self.context_limit.is_some_and(|n| n < 32_000) {
+            return Err("the context limit must be at least 32000 tokens".into());
+        }
+        Ok(())
+    }
 }
 
 impl SessionSpec {
@@ -116,11 +131,13 @@ impl SessionSpec {
             model: self.model.clone(),
             effort: self.effort,
             provider: self.provider,
+            context_limit: self.context_limit,
         }
     }
 
     /// Why it can't run, if it can't: a dirigent has no source, and a machine has some of each.
     pub fn check(&self) -> Result<(), String> {
+        self.settings().check_context_limit()?;
         if self.part == Part::Dirigent && self.source.is_some() {
             return Err("a dirigent's session has no source".into());
         }
@@ -160,6 +177,7 @@ impl From<SessionSpec> for pb::SessionSpec {
     fn from(spec: SessionSpec) -> Self {
         pb::SessionSpec {
             model: spec.model,
+            context_limit: spec.context_limit,
             effort: spec.effort.map(|e| pb::Effort::from(e) as i32),
             source: spec.source.map(|s| match s {
                 Source::Git { url, reference } => pb::session_spec::Source::Git(pb::GitSource {
@@ -190,6 +208,7 @@ impl TryFrom<pb::SessionSpec> for SessionSpec {
         }
         Ok(SessionSpec {
             model: spec.model,
+            context_limit: spec.context_limit,
             effort: effort(spec.effort).map_err(|e| format!("a spec with {e}"))?,
             source: spec.source.map(|s| match s {
                 pb::session_spec::Source::Git(g) => Source::Git {
@@ -216,6 +235,7 @@ impl From<Settings> for pb::Settings {
     fn from(s: Settings) -> Self {
         pb::Settings {
             model: s.model,
+            context_limit: s.context_limit,
             effort: s.effort.map(|e| pb::Effort::from(e) as i32),
             provider: pb::Provider::from(s.provider) as i32,
         }
@@ -231,6 +251,7 @@ impl TryFrom<pb::Settings> for Settings {
         }
         Ok(Settings {
             model: s.model,
+            context_limit: s.context_limit,
             effort: effort(s.effort)?,
             provider: provider(s.provider)?,
         })
@@ -395,6 +416,7 @@ mod tests {
             SessionSpec::default(),
             SessionSpec {
                 model: "m".into(),
+                context_limit: Some(200_000),
                 effort: None,
                 source: Some(Source::Git {
                     url: "u".into(),
@@ -406,6 +428,7 @@ mod tests {
             },
             SessionSpec {
                 model: "m".into(),
+                context_limit: Some(200_000),
                 effort: Some(Effort::Max),
                 source: Some(Source::Git {
                     url: "u".into(),
@@ -421,6 +444,7 @@ mod tests {
             },
             SessionSpec {
                 model: "m".into(),
+                context_limit: Some(200_000),
                 effort: None,
                 source: None,
                 part: Part::Dirigent,
@@ -435,6 +459,7 @@ mod tests {
         }
         let unspecified = pb::SessionSpec {
             model: "m".into(),
+            context_limit: Some(200_000),
             effort: Some(pb::Effort::Unspecified as i32),
             source: None,
             part: 0,

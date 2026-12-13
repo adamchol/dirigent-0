@@ -144,6 +144,7 @@ message SessionSpec {
   Provider provider = 5;
   // Its machine; absent, the cluster's default one.
   Resources resources = 6;
+  optional uint32 context_limit = 7;
 }
 
 // A player's machine: its cores, and its memory and workspace disk in GiB.
@@ -252,4 +253,5 @@ message Settings {
   // Absent: no extended thinking.
   optional Effort effort = 2;
   Provider provider = 3;
+  optional uint32 context_limit = 4;
 }

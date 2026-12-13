@@ -175,6 +175,7 @@ impl Log {
             summary,
             first_kept,
             usage: Usage::default(),
+            call: None,
         };
         self.events.push((id, event));
     }

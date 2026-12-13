@@ -212,6 +212,17 @@ impl PlanTokens {
         PlanTokens { tokens, refresh }
     }
 
+    /// A provider switch can arrive just before the matching credentials.
+    pub async fn ready(&self) -> Option<String> {
+        self.tokens
+            .clone()
+            .wait_for(|t| t.openai.is_some() || t.openai_unavailable.is_some())
+            .await
+            .ok()?
+            .openai
+            .clone()
+    }
+
     /// The latest, or why there's none (control's word).
     pub fn current(&self) -> Result<String, String> {
         let t = self.tokens.borrow();
@@ -254,6 +265,16 @@ impl AnthropicKey {
         AnthropicKey {
             tokens: watch::channel(tokens).1,
         }
+    }
+
+    pub async fn ready(&self) -> Option<String> {
+        self.tokens
+            .clone()
+            .wait_for(|t| t.anthropic.is_some() || t.anthropic_unavailable.is_some())
+            .await
+            .ok()?
+            .anthropic
+            .clone()
     }
 
     /// The key, or why there's none (control's word).

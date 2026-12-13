@@ -281,6 +281,7 @@ impl Reading {
             content,
             stop_reason,
             usage,
+            call: None,
         });
     }
 }

@@ -169,6 +169,7 @@ impl Entry {
             | Event::ModelDelta { .. }
             | Event::ModelCancelled
             | Event::Error { .. }
+            | Event::CompactionStarted
             | Event::CompactionFailed { .. }
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
@@ -603,6 +604,7 @@ mod tests {
             content,
             stop_reason: stop,
             usage: Usage::default(),
+            call: None,
         }
     }
 
@@ -644,6 +646,7 @@ mod tests {
             summary: summary.into(),
             first_kept: first_kept.into(),
             usage: Usage::default(),
+            call: None,
         }
     }
 
@@ -1094,6 +1097,7 @@ mod tests {
         let reply = Event::AssistantMessage {
             content: vec![text("r")],
             stop_reason: StopReason::EndTurn,
+            call: None,
             usage: Usage {
                 input: 1000,
                 output: 10,

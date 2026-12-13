@@ -30,8 +30,16 @@ another spec it's refused (`409`). The caller becomes the owner.
   or none (`null`). Models that can't stop thinking (Claude Opus and Sonnet 5.5 and later, Fable;
   GPT's Astra and Sol, GPT-6.2 Astra among them) run "none" at their lowest effort instead.
 
-The context window is 200k tokens on Anthropic and 272k on ChatGPT; long sessions are
-[compacted](agent.md#compaction) before they reach it.
+The **Context budget** in the model picker defaults to the model's window. On attach or a model
+switch, the player checks Anthropic's model metadata or the linked ChatGPT plan's catalog. If the
+lookup fails, it uses known model sizes (for example 1M on Sonnet 5 and 400k on GPT-5.5) and
+falls back to 200k on unknown Claude models or 272k on unknown plan models. An operator can
+replace discovery with `DIRIGENT_CONTEXT_WINDOW` on the player.
+
+Set a lower budget to reduce the cost of long sessions. The session's `context_limit` in tokens
+(minimum 32,000; omit or set to null for Auto) can lower but never raise the player's window.
+[Compaction](agent.md#compaction) starts at 90%: 900k on a 1M window, or 360k with a 400k cap.
+The usage panel shows the window and trigger of the last measured reply, not the next request.
 
 ### Switching model, provider or thinking
 
@@ -46,8 +54,7 @@ conversation goes on whole.
   Anthropic.
 - Thinking doesn't cross providers: switched from Anthropic to ChatGPT (or back), the model gets the
   conversation without the other's reasoning. Between Claude models it all goes back.
-- A smaller context window (Anthropic's 200k after ChatGPT's 272k) compacts the conversation first
-  if it no longer fits.
+- A smaller window or budget compacts the conversation before the next call if it reaches the new threshold.
 - Switching to a ChatGPT plan needs a working link, as making a session on one does.
 
 ### Source
