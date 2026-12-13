@@ -503,6 +503,10 @@ fn router(control: &'static Control) -> Router {
             "/sessions/{id}/environment",
             axum::routing::put(put_environment),
         )
+        .route(
+            "/sessions/{id}/draft",
+            axum::routing::get(get_draft).put(put_draft),
+        )
         .route("/sessions/{id}/model", axum::routing::put(put_model))
         .route("/sessions/{id}/machine", axum::routing::put(put_machine))
         .route(
@@ -1864,6 +1868,50 @@ async fn archived(
         Ok(Archive::Unknown) => Err(not_found()),
         Err(e) => Err(failed(&format!("archiving the session {id}"), e)),
     }
+}
+
+async fn get_draft(
+    State(control): State<&'static Control>,
+    Caller(caller): Caller,
+    Path(id): Path<Uuid>,
+) -> Result<impl axum::response::IntoResponse, Failed> {
+    owned(control, id, &caller).await?;
+    let text = control
+        .store
+        .draft(id)
+        .await
+        .map_err(|e| failed("reading a draft", e))?;
+    Ok(([("cache-control", "no-store")], Json(text)))
+}
+
+#[derive(Deserialize)]
+struct Draft {
+    before: String,
+    text: String,
+}
+
+async fn put_draft(
+    State(control): State<&'static Control>,
+    Caller(caller): Caller,
+    Path(id): Path<Uuid>,
+    Json(draft): Json<Draft>,
+) -> Result<StatusCode, Failed> {
+    owned(control, id, &caller).await?;
+    if draft.text.len() > 256 * 1024 || draft.text.contains('\0') || draft.before.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "draft must be text up to 256 KiB".into(),
+        ));
+    }
+    if !control
+        .store
+        .save_draft(id, &draft.before, &draft.text)
+        .await
+        .map_err(|e| failed("saving a draft", e))?
+    {
+        return Err((StatusCode::CONFLICT, "draft changed elsewhere".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Let `subject` read the session (the caller's).
@@ -3913,6 +3961,73 @@ mod e2e {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(info(&base, s).await.player, None);
+    }
+
+    #[tokio::test]
+    async fn e2e_drafts_are_private_and_stale_writes_are_refused() {
+        use reqwest::{Method, StatusCode};
+        let Some(base) = start_recording(recorder(false)).await else {
+            return;
+        };
+        let id = Uuid::new_v4();
+        put(&base, id).await;
+        let path = format!("/sessions/{id}/draft");
+        let viewer = format!("/sessions/{id}/viewers/{B}");
+        call(A, Method::PUT, &base, &viewer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let save = serde_json::json!({"before":"", "text":"my `draft`"});
+        assert_eq!(
+            send_json(&base, A, Method::PUT, &path, save.clone())
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(A, Method::GET, &base, &path)
+                .send()
+                .await
+                .unwrap()
+                .json::<String>()
+                .await
+                .unwrap(),
+            "my `draft`"
+        );
+        assert_eq!(
+            call(B, Method::GET, &base, &path)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_json(&base, B, Method::PUT, &path, save).await.0,
+            StatusCode::FORBIDDEN
+        );
+        for (before, status) in [
+            ("", StatusCode::CONFLICT),
+            ("my `draft`", StatusCode::NO_CONTENT),
+        ] {
+            let clear = serde_json::json!({"before":before,"text":""});
+            assert_eq!(
+                send_json(&base, A, Method::PUT, &path, clear).await.0,
+                status
+            );
+        }
+        assert_eq!(
+            call(A, Method::GET, &base, &path)
+                .send()
+                .await
+                .unwrap()
+                .json::<String>()
+                .await
+                .unwrap(),
+            ""
+        );
     }
 
     #[tokio::test]

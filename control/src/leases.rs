@@ -264,6 +264,32 @@ impl Store {
         rows.iter().map(session_info).next().transpose()
     }
 
+    pub async fn draft(&self, id: Uuid) -> anyhow::Result<String> {
+        let row = self
+            .db()
+            .await?
+            .query_one(
+                "SELECT coalesce(draft, '') FROM dirigent.sessions WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
+    // Don't overwrite another tab's edits, including when clearing after a send.
+    pub async fn save_draft(&self, id: Uuid, before: &str, text: &str) -> anyhow::Result<bool> {
+        let n = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE dirigent.sessions SET draft = nullif($3, '') WHERE id = $1 \
+             AND coalesce(draft, '') IN ($2, $3) AND deleting IS NULL",
+                &[&id, &before, &text],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     /// The sessions `caller` owns or views.
     pub async fn sessions(&self, caller: &str) -> anyhow::Result<Vec<SessionInfo>> {
         let rows = self
