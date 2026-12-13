@@ -69,7 +69,7 @@ jobs:
       - name: Build the dev shell
         run: |
           # shellcheck disable=SC2016 # expanded in the dev shell
-          nix develop --profile "$RUNNER_TEMP/shell" -c bash -c 'dirname "$(command -v cargo)"' >>"$GITHUB_PATH"
+          nix develop --profile "$RUNNER_TEMP/shell" -c bash -c 'dirname "$(command -v cargo)" >>"$GITHUB_PATH"'
       - uses: Swatinem/rust-cache@v2
       - name: Fetch VM, build images, provision cluster and compile tests in parallel
         run: |
@@ -157,7 +157,7 @@ jobs:
       - name: Build the dev shell
         run: |
           # shellcheck disable=SC2016 # expanded in the dev shell
-          nix develop --profile "$RUNNER_TEMP/shell" -c bash -c 'dirname "$(command -v cargo)"' >>"$GITHUB_PATH"
+          nix develop --profile "$RUNNER_TEMP/shell" -c bash -c 'dirname "$(command -v cargo)" >>"$GITHUB_PATH"'
           cachix push dirigent "$RUNNER_TEMP/shell"
       - uses: Swatinem/rust-cache@v2
       - name: Build
