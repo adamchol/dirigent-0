@@ -13,23 +13,20 @@ live, so what you see is what the player is doing right now.
 
 ## Layout
 
-- **The sidebar** (a sheet on phones) lists your sessions, with **New session** at the bottom and
-  the account menu below it.
-- **The top bar** shows the open session's title and description, its **Viewers** (yours only), a
-  **Start** button when it's idle, and its **…** menu.
-- **The chat** is the session's log, with the composer at the bottom.
-- **The status bar** shows the connection (**Live**, **Connecting**, **Offline**), the player
-  (`Player <id> · epoch N · <its version>`, with `· away` while it's disconnected, or **Idle**), what it's doing
-  (**Working**, **Starting**, **Workspace**, **Starting turn**), and on the right the model, effort,
-  machine, and how much context the conversation uses.
+- **The sidebar** (a sheet on phones) lists your sessions, with **New session** at the top and the
+  account menu at the bottom. Hover at the top left to peek or use **⌘/Ctrl+B** to pin it.
+- **The top bar** shows the open session, search, **Viewers** (yours only), **Start** when idle,
+  and the **…** menu. Press **⌘/Ctrl+/** for keyboard shortcuts.
+- **The composer** below the chat has the model, thinking, context budget and machine controls,
+  plus the context ring. Changes to model settings apply to the next call.
 
 The open session is in the URL (`#<session-id>`), so a link opens it.
 
 ## The sessions list
 
-Sessions are ordered by their latest activity (renames don't count). The filter matches titles and
-repositories. Sessions others shared with you are under **Shared with you**; archived ones under
-**Archived**.
+Sessions are grouped by state and ordered by latest activity (renames don't count). **⌘/Ctrl+K**
+searches titles, repositories and recent messages. Use the arrow keys to preview and Enter to open.
+Sessions others shared with you are under **Shared with you**; archived ones under **Archived**.
 
 Each session's dot is its state: filled and haloed when **active** (a player is attached), grey when
 **away**, a ring when **idle**. Its name is its title, or its repository (`owner/repo@ref`),
@@ -54,14 +51,14 @@ Copy ID, Archive (or Unarchive, and Delete… once archived).
 | **Machine** | Cores, memory and disk, for the cluster. Left at the default, the session gets the default machine as it is when it starts. A machine other than the default can't use a warm VM, so it starts slower. |
 | **Start it** | On (default): a player takes it at once. |
 
-**Make it** creates the session. It's yours; nothing about it can be changed later except its
-title, viewers, secrets and where it runs.
+**Make it** creates the session. The model picker lets you [cap the context budget](sessions.md#model-provider-and-thinking) now or later.
 
 ## The chat
 
 ### Writing
 
-Type in the composer and press **Enter** (Shift+Enter for a new line). Your message shows as
+Type in the composer and press **Enter** (Shift+Enter for a new line). Unsent text is saved as a
+private draft for the session owner, outside the conversation. Your message shows as
 **Sending**, then **Queued** until a turn takes it. If the session is idle, sending starts it.
 
 While a turn runs, the composer says **Steer the running turn…**: what you send joins that turn,
@@ -73,10 +70,18 @@ archived session.
 
 ### Reading
 
-The chat shows your messages, the replies as they stream, thinking (collapsed: **Thinking**, then
-**Thought**), and tool calls as one line each (**Ran**, **Read**, **Wrote**, **Edited**,
-**Searched for**, **Found files**…), expandable to their input and output. Each turn ends with a
-marker (**Done**, **Interrupted**, **Aborted**, **Failed**) and its token usage.
+Long runs of tools and thoughts fold into a stack. Running calls and a preview of the latest
+successful edit stay visible. Expand the stack for individual calls, newest first. **Compacting
+context…** shows elapsed time while the player summarizes the conversation.
+
+When a coder asks a question or requests a secret, the session needs attention. Answer in the
+question card or use the secret dialog, not the composer. Answering resumes the session.
+
+The context ring shows the last measured prompt plus output, before new tool results. The tick
+marks the automatic compaction threshold. Click the ring for session totals, or a turn's footer
+for just that turn. Input totals count the prompt again on every call, including cached tokens.
+API cost estimates include reported compaction usage, not titles or unreported calls. They're a
+comparison at standard rates, **not** a charge to your ChatGPT plan.
 
 A session opens on its last 20 turns; scrolling to the top loads 20 more at a time (**Earlier
 turns…**), so a long session (an imported one, say) opens as fast as a short one.
@@ -107,8 +112,6 @@ The **…** at the top:
 |---|---|
 | **Rename** | Title (up to 80 characters) and description (up to 300). **Keep this name** (on by default) stops the agent from renaming it; off, it names it again as the work moves on. |
 | **Secrets** | The session's own secrets, and the names it gets from yours. See [Accounts and secrets](accounts-and-secrets.md#secrets). |
-| **Model** | Its model, effort and provider; running, it takes them from its next call. See [Sessions](sessions.md#switching-model-provider-or-thinking). |
-| **Machine** | Its cores, memory and disk, on the cluster. Idle, its next start runs on them; running, it moves once its turn is done. See [Sessions](sessions.md#machine). |
 | **Runs on** | (Idle sessions.) The cluster or one of your hosts, for its next start. A session placed on a host that isn't connected shows it as **(not connected)**. |
 | **Open locally** | The commands to follow its workspace on your machine (`dirigent login`, `dirigent sync`). |
 | **Copy ID** | The session's id. |

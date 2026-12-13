@@ -43,8 +43,8 @@ The usage panel shows the window and trigger of the last measured reply, not the
 
 ### Switching model, provider or thinking
 
-A session's model, effort and provider can change while it lives: **Model** in the session menu, the
-dirigent's `update_session`, or `PUT /sessions/{id}/model` with `{"model", "effort", "provider"}`. The
+A session's model, effort and provider can change while it lives: the model picker in the composer, the
+dirigent's `update_session`, or `PUT /sessions/{id}/model` with `{"model", "effort", "provider", "context_limit"?}`. The
 conversation goes on whole.
 
 - **Running**, it takes them from its next model call; a call running finishes as it began. The log
