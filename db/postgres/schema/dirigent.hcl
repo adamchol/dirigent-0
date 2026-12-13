@@ -52,6 +52,11 @@ table "dirigent.sessions" {
     type = text
     null = true
   }
+  # Unsent text, private to the owner; never part of the log or the session listing.
+  column "draft" {
+    type = text
+    null = true
+  }
   # Since when it's being deleted (its owner deleted it, archived: no one has access, and control
   # removes what it left, this row last).
   column "deleting" {
@@ -137,7 +142,7 @@ function "dirigent.grant_insert_kinds" {
       every_kind text[] := inputs || ARRAY[
         'player_attached', 'player_detached', 'player_failed', 'workspace_ready',
         'workspace_restored', 'checkpoint', 'checkpoint_failed', 'turn_started', 'steered',
-        'model_delta', 'assistant_message', 'model_cancelled', 'error', 'compacted',
+        'model_delta', 'assistant_message', 'model_cancelled', 'error', 'compaction_started', 'compacted',
         'compaction_failed', 'tool_result', 'turn_ended', 'session_update', 'files_changed',
         'secrets_changed', 'imported', 'model_changed', 'memory_changed', 'input_requested'];
       conversation text[] := ARRAY[
