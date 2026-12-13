@@ -116,7 +116,9 @@ export type Event =
     }
   | { kind: "turn_ended"; data: { reason: "completed" | "aborted" | "failed"; interrupt?: string } }
   | { kind: "titled"; data: Named }
-  /** The owner's answer to a dirigent's `request_secret` call `call`: never the value. */
+  | { kind: "input_requested"; data: { call: string } }
+  | { kind: "question_answered"; data: { call: string; text: string } }
+  /** The owner's answer to a secret request: never the value. */
   | { kind: "secret_answered"; data: { session: string; name: string; provided: boolean; call: string } }
   | { kind: "secrets_changed"; data: { names: string[] } }
   /** The conversation before it was another agent's session (`from`), which worked in `cwd` from
@@ -130,6 +132,12 @@ export interface Named {
   hold?: boolean;
 }
 
+export interface Question {
+  question: string;
+  multiple?: boolean;
+  options?: { label: string; description?: string; recommended?: boolean }[];
+}
+
 /** One thing the timeline shows. `key` is stable across updates (row ids, call ids). */
 export type Item =
   /** `queued` until a turn takes it; `via`, the dirigent session that wrote it as its author. */
@@ -141,15 +149,16 @@ export type Item =
   | { t: "thinking"; key: string; text: string }
   /** A tool call with its result, once there is one. */
   | { t: "tool"; key: string; name: string; input: unknown; result?: { content: string; isError: boolean; attachments?: Attachment[] } }
-  /** A dirigent asking its owner for a secret a session needs (its `request_secret` call), and
-   * their answer, once given. */
+  | { t: "question"; key: string; questions: Question[]; requestId?: string; answered?: boolean; result?: { content: string; isError: boolean } }
+  /** A secret for this session or one the dirigent directs. */
   | {
       t: "request";
       key: string;
       session: string;
       name: string;
       why: string;
-      result?: { content: string; isError: boolean };
+      requestId?: string;
+      result?: { content: string; isError: boolean; awaitRequest?: boolean };
       answer?: "provided" | "declined";
     }
   | { t: "turn"; key: string; reason: string; interrupted: boolean; usage: Usage }
@@ -189,14 +198,16 @@ export type Shown = "conversation" | "activity" | "all";
 /** The agents sessions are imported from, by their names in `imported`. */
 const AGENTS: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
 
-const ITEMS = new Set(["user_message", "session_update", "turn_started", "steered", "user_interrupt", "assistant_message", "tool_result", "turn_ended"]);
+const ITEMS = new Set(["user_message", "question_answered", "session_update", "turn_started", "steered", "user_interrupt", "assistant_message", "tool_result", "turn_ended"]);
 
 /** The log's rows, in order, as a timeline, `shown` as much of it as the user wants. */
 export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): Timeline {
   const items: Item[] = [];
   const users = new Map<string, { queued: boolean }>();
   const tools = new Map<string, Extract<Item, { t: "tool" }>>();
-  const requests = new Map<string, Extract<Item, { t: "request" }>>();
+  type Input = Extract<Item, { t: "request" | "question" }>;
+  const requests = new Map<string, Input>();
+  const byRequest = new Map<string, Input>();
   let openTurn: string | undefined;
   let usage = NO_USAGE;
   // the model, effort and provider the log last said, as a line
@@ -218,7 +229,22 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
       continue;
     }
     switch (e.kind) {
+      case "input_requested": {
+        const request = requests.get(e.data.call);
+        if (request?.result && !request.result.isError) {
+          request.requestId = row.id;
+          request.key = row.id;
+          byRequest.set(row.id, request);
+        }
+        if (shown === "all") note(row, "dim", "Input requested");
+        break;
+      }
+      case "question_answered":
       case "user_message": {
+        if (e.kind === "question_answered") {
+          const q = byRequest.get(e.data.call);
+          if (q?.t === "question") q.answered = true;
+        }
         const user: Extract<Item, { t: "user" }> = {
           t: "user",
           key: row.id,
@@ -226,8 +252,8 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
           ts: row.ts,
           text: e.data.text,
           queued: true,
-          ...(e.data.via ? { via: e.data.via } : {}),
-          ...(e.data.attachments ? { attachments: e.data.attachments } : {}),
+          ...(e.kind === "user_message" && e.data.via ? { via: e.data.via } : {}),
+          ...(e.kind === "user_message" && e.data.attachments ? { attachments: e.data.attachments } : {}),
         };
         users.set(row.id, user);
         items.push(user);
@@ -269,18 +295,16 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
           const key = `${row.id}:${i}`;
           if (b.type === "text" && b.text) items.push({ t: "text", key, text: b.text });
           else if (b.type === "thinking" && b.text) items.push({ t: "thinking", key, text: b.text });
-          else if (b.type === "tool_call" && b.name === "request_secret") {
-            const input = (b.input ?? {}) as { session?: string; name?: string; why?: string };
-            const request: Extract<Item, { t: "request" }> = {
-              t: "request",
-              key: b.id,
-              session: input.session ?? "",
-              name: input.name ?? "",
-              why: input.why ?? "",
-            };
+          else if (b.type === "tool_call" && (b.name === "request_secret" || b.name === "ask_user")) {
+            const input = (b.input ?? {}) as Record<string, unknown>;
+            const field = (k: string) => typeof input[k] === "string" ? input[k] : "";
+            const request: Input = b.name === "ask_user"
+              ? { t: "question", key, questions: Array.isArray(input.questions) ? input.questions : [] }
+              : { t: "request", key: b.id, session: field("session") || row.session_id, name: field("name"), why: field("why") };
             requests.set(b.id, request);
             items.push(request);
           } else if (b.type === "tool_call") {
+            requests.delete(b.id);
             const tool = { t: "tool", key: b.id, name: b.name, input: b.input } as Extract<Item, { t: "tool" }>;
             tools.set(b.id, tool);
             items.push(tool);
@@ -292,6 +316,7 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
         const attachments = e.data.is_error || !Array.isArray(files) ? [] : files;
         const result = {
           content: e.data.content, isError: e.data.is_error,
+          ...((e.data.meta as { await_request?: boolean } | null)?.await_request ? { awaitRequest: true } : {}),
           ...(attachments.length && e.data.name !== "ShareFile" ? { attachments } : {}),
         };
         const request = requests.get(e.data.call_id);
@@ -373,8 +398,9 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
         note(row, "dim", `${e.data.hold ? "renamed" : "titled"}: ${e.data.title}`, e.data.description);
         break;
       case "secret_answered": {
-        const request = requests.get(e.data.call);
-        if (request) request.answer = e.data.provided ? "provided" : "declined";
+        const request = byRequest.get(e.data.call) ?? requests.get(e.data.call);
+        if (request?.t === "request" && request.name === e.data.name && request.session === e.data.session)
+          request.answer = e.data.provided ? "provided" : "declined";
         note(row, "dim", `${e.data.provided ? "provided" : "declined"}: ${e.data.name}`);
         break;
       }
@@ -434,6 +460,8 @@ export function startup(rows: readonly EventRow[], epoch: number | null, repo?: 
         checkpoint = true;
         break;
       case "user_message":
+      case "question_answered":
+      case "secret_answered":
       case "session_update":
         queued.set(row.id, at);
         break;
@@ -557,6 +585,26 @@ export function streamed(rows: readonly DeltaRow[]): Streamed[] {
     }
   }
   return blocks.filter((b): b is Streamed => b !== undefined);
+}
+
+/** Only handoffs and replies, not every session's messages and tool output. */
+export const INPUT_QUERY = "select session_id, offset, id, kind, data from session_events where kind in ('input_requested', 'question_answered', 'secret_answered') order by offset";
+export type InputRow = Pick<EventRow, "session_id" | "offset" | "id" | "kind" | "data">;
+
+/** Oldest unanswered handoff per session, including sessions with no live player. */
+export function pendingInputs(rows: readonly InputRow[]) {
+  const pending = new Map<string, InputRow>();
+  for (const row of rows) {
+    if (row.kind === "input_requested") pending.set(`${row.session_id}:${row.id}`, row);
+    else {
+      try {
+        pending.delete(`${row.session_id}:${JSON.parse(row.data).call}`);
+      } catch { /* an unreadable answer can't settle a request */ }
+    }
+  }
+  const oldest = new Map<string, number>();
+  for (const row of pending.values()) if (!oldest.has(row.session_id)) oldest.set(row.session_id, Number(row.offset));
+  return oldest;
 }
 
 /** Each session's latest event (its streaming deltas aside), of those the user may read: how

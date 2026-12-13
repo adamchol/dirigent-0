@@ -104,6 +104,8 @@ struct Turn {
     pending: Vec<String>,
     /// A user message arrived during the current model call.
     steered: bool,
+    /// Successful requests in this batch, published once every tool has settled.
+    requests: Vec<String>,
     interrupted: bool,
     /// A compaction ran since the last reply, so another would gain nothing.
     compacted: bool,
@@ -342,6 +344,8 @@ pub fn close_unfinished(events: &[(String, Event)], interrupt: Option<String>) -
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
             | Event::MemoryChanged { .. }
+            | Event::InputRequested { .. }
+            | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. }
             | Event::SecretsChanged { .. }
             | Event::Imported { .. }
@@ -398,6 +402,7 @@ impl Run<'_> {
         match ev {
             Event::UserMessage { .. }
             | Event::SessionUpdate { .. }
+            | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. } => {
                 let text = ev.as_message();
                 if self.turn.is_none() {
@@ -491,6 +496,7 @@ impl Run<'_> {
             token: CancellationToken::new(),
             pending: Vec::new(),
             steered: false,
+            requests: Vec::new(),
             interrupted: false,
             compacted: false,
             interrupt: None,
@@ -555,18 +561,35 @@ impl Run<'_> {
                     self.call_model();
                 }
             }
-            Event::ToolResult { call_id, .. } => {
+            Event::ToolResult {
+                call_id,
+                name,
+                is_error,
+                ..
+            } => {
                 if self.turn.is_none() {
                     return;
                 }
                 self.record(&ev).await;
                 let Some(t) = &mut self.turn else { return };
+                if !is_error && matches!(name.as_str(), "ask_user" | "request_secret") {
+                    t.requests.push(call_id.clone());
+                }
                 t.pending.retain(|id| id != call_id);
                 if !t.pending.is_empty() {
                     return;
                 }
                 if t.interrupted {
                     self.end_turn(TurnEndReason::Aborted).await;
+                    return;
+                }
+                let requests = std::mem::take(&mut t.requests);
+                let yield_turn = !requests.is_empty() && !t.steered;
+                for call in requests {
+                    self.record(&Event::InputRequested { call }).await;
+                }
+                if yield_turn {
+                    self.end_turn(TurnEndReason::Completed).await;
                 } else {
                     self.call_model();
                 }
@@ -586,12 +609,15 @@ impl Run<'_> {
             | Event::Steered { .. }
             | Event::TurnEnded { .. }
             | Event::Titled { .. }
+            | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. }
             | Event::SecretsChanged { .. }
             | Event::Imported { .. }
             | Event::ModelChanged { .. } => {}
             // the workspace, as a tool left it: in the log, never the history
-            Event::FilesChanged { .. } | Event::MemoryChanged { .. } => {
+            Event::FilesChanged { .. }
+            | Event::MemoryChanged { .. }
+            | Event::InputRequested { .. } => {
                 self.session.publish(&ev).await;
             }
         }
@@ -1071,6 +1097,8 @@ fn log_event(ev: &Event) {
         | Event::Titled { .. }
         | Event::FilesChanged { .. }
         | Event::MemoryChanged { .. }
+        | Event::InputRequested { .. }
+        | Event::QuestionAnswered { .. }
         | Event::SecretAnswered { .. }
         | Event::SecretsChanged { .. }
         | Event::Imported { .. }
@@ -1430,6 +1458,8 @@ mod tests {
                 Event::CompactionFailed { message } => format!("compaction-failed:{message}"),
                 Event::TurnEnded { reason, .. } => format!("end:{reason:?}"),
                 Event::FilesChanged { .. } | Event::MemoryChanged { .. } => "files".into(),
+                Event::InputRequested { call } => format!("requested:{call}"),
+                Event::QuestionAnswered { text, .. } => format!("answer:{text}"),
                 Event::SecretAnswered { name, provided, .. } => format!("answer:{name}:{provided}"),
                 Event::SecretsChanged { names } => format!("secrets:{}", names.join(",")),
                 Event::Imported { from, .. } => format!("imported:{from}"),
@@ -1473,7 +1503,17 @@ mod tests {
         let names: Vec<_> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebFetch"]
+            vec![
+                "Bash",
+                "Read",
+                "Write",
+                "Edit",
+                "Glob",
+                "Grep",
+                "WebFetch",
+                "ask_user",
+                "request_secret"
+            ]
         );
     }
 

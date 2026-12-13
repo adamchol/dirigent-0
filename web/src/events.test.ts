@@ -1,8 +1,30 @@
 import { expect, test } from "bun:test";
 
-import { attached, attachedBefore, callStart, contextSize, logStart, PAGE, startup, streamed, timeline, titles, type EventRow } from "./events.ts";
+import { pendingInputs, attached, attachedBefore, callStart, contextSize, logStart, PAGE, startup, streamed, timeline, titles, type EventRow } from "./events.ts";
 
 let offset = 0;
+
+test("questions and secrets stay pending independently across turns and player replacements", () => {
+  const ask = (id: string, name: string, input: unknown) => [
+    row(`m${id}`, "assistant_message", { content: [{ type: "tool_call", id: "mock-1", name, input }], usage: usage(1, 1) }),
+    row(`r${id}`, "tool_result", { call_id: "mock-1", name, content: "Asked", is_error: false }),
+    row(id, "input_requested", { call: "mock-1" }),
+  ];
+  const q = ask("q", "ask_user", { questions: [{ question: "Branch?" }] });
+  const s = ask("s", "request_secret", { name: "TOKEN", why: "to publish" });
+  const answer = row("reply", "question_answered", { call: "q", text: "Branch?\\nmain" }, "user:dev");
+  const decline = row("decline", "secret_answered", { call: "s", name: "TOKEN", provided: false, session: s[0]!.session_id });
+  const markers = [q[2]!, s[2]!];
+  const session = s[0]!.session_id;
+  expect(pendingInputs(markers).get(session)).toBe(Number(q[2]!.offset));
+  expect(pendingInputs([...markers, { ...answer, session_id: "other" }]).get(session)).toBe(Number(q[2]!.offset));
+  expect(pendingInputs([...markers, answer]).get(session)).toBe(Number(s[2]!.offset));
+  expect(pendingInputs([...markers, answer, decline]).size).toBe(0);
+  const { items } = timeline([...q, ...s, row("end", "turn_ended", { reason:"completed" }), answer, row("start", "turn_started", {input:"reply"}), decline]);
+  expect(items[0]).toMatchObject({t:"question", requestId:"q", answered:true});
+  expect(items[1]).toMatchObject({t:"request", session, answer:"declined"});
+  expect(items.find(i=>i.t === "user")).toMatchObject({text:"Branch?\\nmain", queued:false});
+});
 
 test("inspections stay in tools, only successful shares surface in chat", () => {
   const attachments = [{ sha256: "a".repeat(64), name: "example.png", media_type: "image/png", size: 12 }];

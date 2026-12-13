@@ -164,6 +164,8 @@ impl Entry {
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
             | Event::MemoryChanged { .. }
+            | Event::InputRequested { .. }
+            | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. }
             | Event::SecretsChanged { .. }
             | Event::ModelChanged { .. } => None,

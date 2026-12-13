@@ -133,13 +133,13 @@ function "dirigent.grant_insert_kinds" {
     DECLARE
       who text;
       wanted text[];
-      inputs text[] := ARRAY['user_message', 'user_interrupt', 'titled', 'secret_answered'];
+      inputs text[] := ARRAY['user_message', 'user_interrupt', 'titled', 'secret_answered', 'question_answered'];
       every_kind text[] := inputs || ARRAY[
         'player_attached', 'player_detached', 'player_failed', 'workspace_ready',
         'workspace_restored', 'checkpoint', 'checkpoint_failed', 'turn_started', 'steered',
         'model_delta', 'assistant_message', 'model_cancelled', 'error', 'compacted',
         'compaction_failed', 'tool_result', 'turn_ended', 'session_update', 'files_changed',
-        'secrets_changed', 'imported', 'model_changed', 'memory_changed'];
+        'secrets_changed', 'imported', 'model_changed', 'memory_changed', 'input_requested'];
       conversation text[] := ARRAY[
         'user_message', 'turn_started', 'steered', 'assistant_message', 'tool_result',
         'turn_ended', 'compacted', 'titled', 'files_changed', 'imported'];

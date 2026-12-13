@@ -257,7 +257,12 @@ pub enum Event {
         parts: u32,
         bundle: String,
     },
-    /// From a session's owner, into a dirigent's log: their answer to its `request_secret` call
+    /// A successful tool batch handed control to the user. The row id identifies this
+    /// request even if a provider reuses `call` after a restart.
+    InputRequested { call: String },
+    /// A non-secret reply to an ask_user request, including the questions for replay.
+    QuestionAnswered { call: String, text: String },
+    /// From a session's owner: their answer to its `request_secret` request
     /// `call`, for the secret `name` of the session `session`, which they `provided` (to control,
     /// never into the log) or declined. An input, as a session update is.
     SecretAnswered {
@@ -311,6 +316,8 @@ impl Event {
         "titled",
         "files_changed",
         "memory_changed",
+        "input_requested",
+        "question_answered",
         "secret_answered",
         "secrets_changed",
         "imported",
@@ -357,6 +364,7 @@ impl Event {
                     "<session_update session=\"{session}\" offset=\"{offset}\">{what}.{reply}</session_update>"
                 ))
             }
+            Event::QuestionAnswered { text, .. } => Some(text.clone()),
             Event::SecretAnswered {
                 session,
                 name,
@@ -413,6 +421,8 @@ mod tests {
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
             | Event::MemoryChanged { .. }
+            | Event::InputRequested { .. }
+            | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. }
             | Event::SecretsChanged { .. }
             | Event::Imported { .. }
@@ -510,6 +520,11 @@ mod tests {
                 part: 0,
                 parts: 1,
                 bundle: s(),
+            },
+            Event::InputRequested { call: s() },
+            Event::QuestionAnswered {
+                call: s(),
+                text: s(),
             },
             Event::SecretAnswered {
                 session: s(),

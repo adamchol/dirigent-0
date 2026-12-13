@@ -90,7 +90,8 @@ impl Director {
             Arc::new(StartSession(self.clone())),
             Arc::new(StopSession(self.clone())),
             Arc::new(UpdateSession(self.clone())),
-            Arc::new(RequestSecret(self.clone())),
+            Arc::new(RequestSecret(Some(self.clone()))),
+            Arc::new(crate::tools::input::AskUser),
         ]
     }
 
@@ -680,11 +681,17 @@ impl Tool for ReadSession {
     }
 }
 
-struct RequestSecret(Arc<Director>);
+pub(crate) struct RequestSecret(pub Option<Arc<Director>>);
 
 #[async_trait]
 impl Tool for RequestSecret {
     fn spec(&self) -> ToolSpec {
+        if self.0.is_none() {
+            return spec("request_secret", "Ask the owner to supply a missing secret to this session's tools. Never ask for the value in chat. Ends this turn; the answer only says provided or declined.", json!({
+                "name": {"type":"string", "description":"Environment variable name, e.g. NPM_TOKEN"},
+                "why": {"type":"string", "description":"Why this session needs it. Never include a value."}
+            }), &["name", "why"]);
+        }
         spec(
             "request_secret",
             "Ask the user for a secret a session you own needs, when it reported one missing (e.g. GITHUB_TOKEN, so it can push): they see your request in this chat, with `why`, and either give it to that session (in its tools' environment, from its next command on; never in the log) or decline. Returns at once: their answer comes later as a <secret_answer> message, which says only whether it was provided. Then tell the session, e.g. with send_message. Never ask for a secret's value in your messages. list_sessions shows the secrets each session has already.",
@@ -702,10 +709,6 @@ impl Tool for RequestSecret {
     }
 
     async fn call(&self, input: Value, _: &ToolCtx, _: CancellationToken) -> ToolOutput {
-        let session = match session_id(&input) {
-            Ok(s) => s,
-            Err(e) => return ToolOutput::error(e),
-        };
         let (name, why) = match (req_str(&input, "name"), req_str(&input, "why")) {
             (Ok(n), Ok(w)) => (n, w),
             (Err(e), _) | (_, Err(e)) => return ToolOutput::error(e),
@@ -716,8 +719,21 @@ impl Tool for RequestSecret {
         if why.trim().is_empty() {
             return ToolOutput::error("Say why the session needs it.");
         }
+        let Some(director) = &self.0 else {
+            if input.as_object().is_none_or(|fields| fields.len() != 2) {
+                return ToolOutput::error(
+                    "A coder may request only name and why for its own session.",
+                );
+            }
+            return ToolOutput::ok(format!("Asked the user for {name} for this session."))
+                .with_meta(json!({"await_request":true}));
+        };
+        let session = match session_id(&input) {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::error(e),
+        };
         let path = format!("/sessions/{session}");
-        let info: SessionInfo = match self.0.api(reqwest::Method::GET, &path, None).await {
+        let info: SessionInfo = match director.api(reqwest::Method::GET, &path, None).await {
             Ok(res) => match res.json().await {
                 Ok(info) => info,
                 Err(e) => return ToolOutput::error(format!("control's session: {e}")),
@@ -737,6 +753,7 @@ impl Tool for RequestSecret {
             "Asked the user for {name} for session {session}.{replaces} Their answer comes as a \
              <secret_answer> message."
         ))
+        .with_meta(json!({"await_request":true}))
     }
 }
 

@@ -38,6 +38,9 @@ import {
   DELTAS_QUERY,
   EARLIER_QUERY,
   LOG_QUERY,
+  INPUT_QUERY,
+  type InputRow,
+  pendingInputs,
   logStart,
   TURN_ENDS_QUERY,
   startup,
@@ -60,6 +63,7 @@ export interface LiveStatus {
   error?: string;
   /** A turn is running. */
   running: boolean;
+  needsInput: boolean;
   /** What it waits on before its turn, while it starts. */
   startup?: Phase;
   /** The model's context at its last call, in tokens. */
@@ -149,10 +153,13 @@ export function Session(props: {
 
   const { report } = props;
   const running = openTurn !== undefined;
+  const inputs = useLiveQuery<InputRow & Record<string, unknown>>(INPUT_QUERY);
+  const oldest = useMemo(() => pendingInputs(inputs.rows).get(props.id), [inputs.rows, props.id]);
+  const needsInput = oldest !== undefined;
   const phase = waiting?.phase;
   useEffect(() => {
-    report({ log: log.status, error: log.error?.message, running, context, startup: phase, version, environment });
-  }, [report, log.status, log.error?.message, running, context, phase, version, environment]);
+    report({ log: log.status, error: log.error?.message, running, needsInput, context, startup: phase, version, environment });
+  }, [report, log.status, log.error?.message, running, needsInput, context, phase, version, environment]);
 
   // what's there when the log first comes in isn't animated in
   const first = useRef<Set<string> | null>(null);
@@ -183,7 +190,11 @@ export function Session(props: {
 
   // a message is for a turn: an idle session is started for it, as a dirigent's send_message does
   async function send(text: string, attachments: Attachment[]) {
-    if (!(await write("user_message", { text, ...(attachments.length ? { attachments } : {}) }))) return false;
+    return submitInput("user_message", { text, ...(attachments.length ? { attachments } : {}) });
+  }
+
+  async function submitInput(kind: string, data: unknown) {
+    if (!(await write(kind, data))) return false;
     if (props.info?.player) return true;
     try {
       await api.start(props.who, props.id);
@@ -196,10 +207,13 @@ export function Session(props: {
   // a dirigent's request for a secret: provided through control, then answered in the log
   const [providing, setProviding] = useState<Request | null>(null);
   const titles = useTitles();
-  const answered = async (r: Request, provided: boolean) => {
-    await write("secret_answered", { session: r.session, name: r.name, provided, call: r.key });
+  const answered = (r: Request, provided: boolean) =>
+    submitInput("secret_answered", { session: r.session, name: r.name, provided, call: r.key });
+  const answer = (r: Request, provided: boolean) => {
+    if (r.session !== props.id && props.info?.spec.part !== "dirigent") return;
+    if (provided) setProviding(r);
+    else void answered(r, false);
   };
-  const answer = (r: Request, provided: boolean) => (provided ? setProviding(r) : answered(r, false));
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
@@ -289,7 +303,8 @@ export function Session(props: {
                     me={props.who.user}
                     first={first.current ?? new Set()}
                     streaming={writing}
-                    answer={owner ? answer : undefined}
+                    answer={owner && !props.info?.archived ? answer : undefined}
+                    reply={owner && !props.info?.archived ? (call, text) => submitInput("question_answered", { call, text }) : undefined}
                   />
                 </>
               )}
@@ -300,6 +315,9 @@ export function Session(props: {
         </MessageScroller>
       </MessageScrollerProvider>
 
+      {oldest !== undefined && oldest < top && (
+        <Button size="sm" variant="ghost" onClick={more} disabled={loadingEarlier}>Load earlier input requests</Button>
+      )}
       <Composer
         closed={!owner ? "Only the session's owner writes to it" : props.info?.archived ? "Archived: unarchive it to write to it" : null}
         running={running}

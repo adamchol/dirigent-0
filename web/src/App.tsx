@@ -446,8 +446,9 @@ function StatusBar({ info, status }: { info?: SessionInfo; status: LiveStatus | 
             {player.attached ? "" : " · away"}
           </span>
         ) : (
-          <span>Idle</span>
+          !status?.needsInput && <span>Idle</span>
         ))}
+      {status?.needsInput && <span role="status" className="text-primary-text">Input needed</span>}
       {status?.running && <span className="text-primary-text">Working</span>}
       {status?.startup && !status.running && <span className="text-primary-text">{STARTING[status.startup]}</span>}
       <span className="flex-1" />

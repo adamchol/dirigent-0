@@ -27,7 +27,7 @@ export function ProvideDialog(props: {
   /** The session's name, as the user knows it. */
   title: string;
   who: Who;
-  provided: (request: Request) => Promise<void>;
+  provided: (request: Request) => Promise<boolean>;
   close: () => void;
 }) {
   const [value, setValue] = useState("");
@@ -48,8 +48,7 @@ export function ProvideDialog(props: {
     setBusy(true);
     try {
       await api.setSecret(props.who, r.name, value, scope === "session" ? r.session : undefined);
-      await props.provided(r);
-      props.close();
+      if (await props.provided(r)) props.close();
     } catch (err) {
       toast.error("Not provided", { description: (err as Error).message });
     } finally {
