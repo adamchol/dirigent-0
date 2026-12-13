@@ -12,6 +12,7 @@ export type Provider = "anthropic" | "chatgpt";
 export interface SessionSpec {
   model: string;
   effort: Effort | null;
+  context_limit?: number;
   source?: Source | null;
   /** Absent: a coder. */
   part?: Part;
@@ -147,17 +148,18 @@ export async function put(who: Who, id: string, spec: Partial<SessionSpec>, star
 export interface ModelSettings {
   model: string;
   effort: Effort | null;
+  context_limit?: number;
   provider: Provider;
 }
 
 export function settingsOf(s: SessionInfo): ModelSettings {
-  return { model: s.spec.model, effort: s.spec.effort, provider: provider(s) };
+  return { model: s.spec.model, effort: s.spec.effort, provider: provider(s), context_limit: s.spec.context_limit };
 }
 
 /** One line of them: "claude-sonnet-5 · high, on a ChatGPT plan". */
 export function settingsLine(s: ModelSettings): string {
   const on = s.provider === "chatgpt" ? ", on a ChatGPT plan" : "";
-  return `${s.model}${s.effort ? ` · ${s.effort}` : " · no thinking"}${on}`;
+  return `${s.model}${s.effort ? ` · ${s.effort}` : " · no thinking"}${on}${s.context_limit ? ` · ${s.context_limit.toLocaleString()} token cap` : ""}`;
 }
 
 /** Switch the session to `settings`: a running player takes them before its next model call. */
