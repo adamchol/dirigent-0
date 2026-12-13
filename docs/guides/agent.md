@@ -40,15 +40,15 @@ those use them well. File tools require absolute paths inside the workspace, scr
 | Tool | Does | Limits |
 |---|---|---|
 | **Bash** | Runs a command with `bash -c` in the workspace. | Default timeout 2 minutes, at most 10. Output (stdout and stderr together) over 30,000 characters keeps its first 20,000 and last 10,000. A nonzero exit is reported as an error with its code. |
-| **Read** | Reads numbered text or inspects a still image. | Text: 2,000 lines by default (`offset`, `limit` for more), lines cut at 2,000 characters, 50 KB per call, files up to 4 MiB (32 MiB in scratch). Images as below. |
+| **Read** | Reads numbered text or inspects a still image. | Text: 300 lines by default (`offset`, `limit` for more), lines cut at 2,000 characters, 50 KB per call, files up to 4 MiB (32 MiB in scratch). Images as below. |
 | **ViewImage** | Inspect a local image (`file_path`) or reopen a session image (`attachment_id`). | Still PNG, JPEG or WebP up to 10 MiB and 32 megapixels. |
 | **ListAttachments** | Look up IDs from session history, including compacted turns. | 40 per page, newest first. |
 | **ShareFile** | Deliver files in chat, each by absolute path or attachment ID, with optional captions. | Up to eight files, 100 MiB each. Only supported images preview inline. |
 | **Write** | Writes a whole file, making parent directories. | An existing file must have been read first, and not changed since. |
 | **Edit** | Replaces an exact string in a file (or every occurrence, with `replace_all`). | The file must have been read and not changed since; the string must occur exactly once otherwise. |
 | **Glob** | Finds files by pattern, newest first. | Respects `.gitignore`, skips hidden files; at most 100 results. |
-| **Grep** | Searches file contents (ripgrep's engine): files with matches, matching lines with context, or counts. | Respects `.gitignore`; 250 results by default (`head_limit`); lines over 500 characters cut. |
-| **WebFetch** | GET a public HTTP(S) URL. Prefers native Markdown, converts HTML, leaves other text unformatted. | 30 seconds, five redirects, 10 MiB decoded. Returns up to 30,000 characters, including an outline for long documents. |
+| **Grep** | Searches file contents (ripgrep's engine): files with matches, matching lines with context, or counts. | Respects `.gitignore`; 250 results by default (`head_limit`); lines over 500 characters cut, output capped at 16 KiB. |
+| **WebFetch** | GET a public HTTP(S) URL. Prefers native Markdown, converts HTML, leaves other text unformatted. | 30 seconds, five redirects, 10 MiB decoded. Returns up to 8,000 characters, including an outline for long documents. The full document stays in scratch. |
 | **WebSearch** (optional) | Sends a public query and optional domain filters to Brave through control. | 1–10 results (default 5), with title, URL and snippet. [Configuration](../operating/configuration.md#search). |
 
 Read, ViewImage, ListAttachments, Glob, Grep, WebFetch and WebSearch calls in one reply run at the
@@ -124,7 +124,8 @@ Long sessions are compacted before they overflow the model's context window:
   20,000 tokens), verbatim; never a tool call without its result.
 - **What replaces the rest**: a summary the same model writes, with fixed sections: *Goal* (quoting
   your latest request), *Constraints and preferences*, *Progress* (done, in progress, blocked), *Key
-  decisions*, *Next steps*, *Critical context*; followed by lists of the files it read and modified.
+  decisions*, *Next steps*, *Critical context*; followed by recent files read and modified (at most
+  24 paths and 2 KiB of path names per list). The complete history remains in the session log.
 - **If it fails** (the summary is empty, cut off, missing its sections, or no shorter), the call goes
   on without it; a second overflow fails the turn.
 

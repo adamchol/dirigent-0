@@ -2619,7 +2619,11 @@ mod tests {
         std::fs::write(&file, format!("{line}\n").repeat(len / 100)).unwrap();
         let mut scripts = vec![
             Script::text("r1", Duration::ZERO),
-            tool_script(&[("c1", "Read", json!({ "file_path": file }))]),
+            tool_script(&[(
+                "c1",
+                "Read",
+                json!({ "file_path": file, "limit": len / 100 }),
+            )]),
         ];
         scripts.extend(then);
         h.provider.reset(scripts);
@@ -2983,7 +2987,7 @@ mod tests {
         let file = h.workdir.join("big2.txt");
         std::fs::write(&file, format!("{line}\n").repeat(400)).unwrap();
         h.provider.reset([
-            tool_script(&[("c2", "Read", json!({ "file_path": file }))]),
+            tool_script(&[("c2", "Read", json!({ "file_path": file, "limit": 400 }))]),
             Script::text("## Goal SUMMARY 2", Duration::ZERO),
             Script::text("done 2", Duration::ZERO),
         ]);

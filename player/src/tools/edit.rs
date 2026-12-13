@@ -82,7 +82,16 @@ impl Tool for Edit {
         ctx.record_read(&path);
 
         let replacements = if replace_all { count } else { 1 };
+        // The replacement itself is already in the tool call. Don't echo a large
+        // insertion or an entire minified line back into the context.
         let snippet = snippet_around(&updated, first, new.len());
+        if snippet.len() > 2048 {
+            return ToolOutput::ok(format!(
+                "Updated {} ({replacements} replacements). Use Read for the surrounding lines.",
+                path.display()
+            ))
+            .with_meta(json!({ "replacements": replacements }));
+        }
         ToolOutput::ok(format!(
             "The file {} has been updated successfully. Here's the result of running `cat -n` on a snippet of the edited file:\n{}",
             path.display(),
@@ -111,6 +120,21 @@ mod tests {
 
     async fn edit(ctx: &ToolCtx, input: Value) -> ToolOutput {
         Edit.call(input, ctx, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn a_large_edit_does_not_echo_the_replacement() {
+        let (_d, ctx) = ctx();
+        let p = write(&ctx, "f.txt", "before");
+        ctx.record_read(&p);
+        let out = edit(
+            &ctx,
+            json!({"file_path": p, "old_string": "before", "new_string": "x".repeat(10000)}),
+        )
+        .await;
+        assert!(!out.is_error);
+        assert!(out.content.len() < 512);
+        assert_eq!(out.meta["replacements"], 1);
     }
 
     #[tokio::test]
