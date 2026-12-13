@@ -2,6 +2,8 @@
 // events (protocol/src/lib.rs, `Event`), and the timeline they make.
 
 import { settingsLine, type ModelSettings } from "./api.ts";
+import { trackFile } from "./changes.ts";
+import { Meter, type CallInfo, type Totals } from "./usage.ts";
 
 /** One row of the log, as `LOG_QUERY` selects it. */
 export interface EventRow {
@@ -38,7 +40,7 @@ export const TURN_ENDS_QUERY =
  * before the turns the chat shows. */
 export const ATTACHED_QUERY =
   "select session_id, offset, partition, ts, id, author, kind, data " +
-  "from session_events where session_id = {session:UUID} and kind = 'player_attached' order by offset";
+  "from session_events where session_id = {session:UUID} and kind in ('player_attached','model_changed') order by offset";
 
 /** How many turns the chat shows at first, and adds each time it's scrolled to the top. */
 export const PAGE = 20;
@@ -104,11 +106,12 @@ export type Event =
   | { kind: "steered"; data: { input: string } }
   | {
       kind: "assistant_message";
-      data: { content: ContentBlock[]; stop_reason: { reason: string; raw?: string }; usage: Usage };
+      data: { content: ContentBlock[]; stop_reason: { reason: string; raw?: string }; usage: Usage; call?: CallInfo };
     }
   | { kind: "model_cancelled"; data?: undefined }
   | { kind: "error"; data: { message: string; retry_in_ms?: number; compact?: boolean } }
-  | { kind: "compacted"; data: { summary: string; first_kept: string; usage: Usage } }
+  | { kind: "compaction_started"; data?: undefined }
+  | { kind: "compacted"; data: { summary: string; first_kept: string; usage: Usage; call?: CallInfo } }
   | { kind: "compaction_failed"; data: { message: string } }
   | {
       kind: "tool_result";
@@ -148,7 +151,7 @@ export type Item =
   | { t: "text"; key: string; text: string }
   | { t: "thinking"; key: string; text: string }
   /** A tool call with its result, once there is one. */
-  | { t: "tool"; key: string; name: string; input: unknown; result?: { content: string; isError: boolean; attachments?: Attachment[] } }
+  | { t: "tool"; key: string; name: string; input: unknown; before?: string; result?: { content: string; isError: boolean; attachments?: Attachment[] } }
   | { t: "question"; key: string; questions: Question[]; requestId?: string; answered?: boolean; result?: { content: string; isError: boolean } }
   /** A secret for this session or one the dirigent directs. */
   | {
@@ -161,7 +164,7 @@ export type Item =
       result?: { content: string; isError: boolean; awaitRequest?: boolean };
       answer?: "provided" | "declined";
     }
-  | { t: "turn"; key: string; reason: string; interrupted: boolean; usage: Usage }
+  | { t: "turn"; key: string; reason: string; interrupted: boolean; usage: Totals }
   /** Anything else: `dim` for the player's own doings, `mark` for what the conversation should show
    * too, `error` for failures. */
   | { t: "note"; key: string; kind: string; tone: Tone; text: string; detail?: string };
@@ -172,17 +175,8 @@ export interface Timeline {
   items: Item[];
   /** The turn running (its `turn_started`'s id), if one is. */
   openTurn?: string;
-}
-
-const NO_USAGE: Usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
-
-function add(a: Usage, b: Usage): Usage {
-  return {
-    input: a.input + b.input,
-    output: a.output + b.output,
-    cache_read: a.cache_read + b.cache_read,
-    cache_write: a.cache_write + b.cache_write,
-  };
+  compactingSince?: number;
+  meter: Meter;
 }
 
 export function parse(row: EventRow): Event {
@@ -201,15 +195,18 @@ const AGENTS: Record<string, string> = { "claude-code": "Claude Code", codex: "C
 const ITEMS = new Set(["user_message", "question_answered", "session_update", "turn_started", "steered", "user_interrupt", "assistant_message", "tool_result", "turn_ended"]);
 
 /** The log's rows, in order, as a timeline, `shown` as much of it as the user wants. */
-export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): Timeline {
+export function timeline(rows: readonly EventRow[], shown: Shown = "activity", prior?: Meter): Timeline {
+  const meter = new Meter(prior);
   const items: Item[] = [];
   const users = new Map<string, { queued: boolean }>();
   const tools = new Map<string, Extract<Item, { t: "tool" }>>();
+  const filesSeen = new Map<string, () => string | undefined>();
   type Input = Extract<Item, { t: "request" | "question" }>;
   const requests = new Map<string, Input>();
   const byRequest = new Map<string, Input>();
   let openTurn: string | undefined;
-  let usage = NO_USAGE;
+  let compactingSince: number | undefined;
+
   // the model, effort and provider the log last said, as a line
   let settings: string | undefined;
   const note = (row: EventRow, tone: Tone, text: string, detail?: string) => {
@@ -228,6 +225,8 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
       note(row, "error", `unreadable ${row.kind} event`, row.data);
       continue;
     }
+    meter.observe(e);
+    if (e.kind === "player_attached" || e.kind === "workspace_ready" || e.kind === "workspace_restored") filesSeen.clear();
     switch (e.kind) {
       case "input_requested": {
         const request = requests.get(e.data.call);
@@ -281,7 +280,7 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
       }
       case "turn_started":
         openTurn = row.id;
-        usage = NO_USAGE;
+        compactingSince = undefined;
         taken(users, e.data.input);
         break;
       case "steered":
@@ -290,7 +289,6 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
       case "user_interrupt":
         break;
       case "assistant_message":
-        usage = add(usage, e.data.usage);
         e.data.content.forEach((b, i) => {
           const key = `${row.id}:${i}`;
           if (b.type === "text" && b.text) items.push({ t: "text", key, text: b.text });
@@ -305,7 +303,7 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
             items.push(request);
           } else if (b.type === "tool_call") {
             requests.delete(b.id);
-            const tool = { t: "tool", key: b.id, name: b.name, input: b.input } as Extract<Item, { t: "tool" }>;
+            const tool = { t: "tool", key, name: b.name, input: b.input } as Extract<Item, { t: "tool" }>;
             tools.set(b.id, tool);
             items.push(tool);
           }
@@ -322,8 +320,10 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
         const request = requests.get(e.data.call_id);
         const tool = tools.get(e.data.call_id);
         if (request) request.result = result;
-        else if (tool) tool.result = result;
-        else items.push({ t: "tool", key: e.data.call_id, name: e.data.name, input: undefined, result });
+        else if (tool) {
+          tool.result = result;
+          trackFile(filesSeen, tool, e.data.meta);
+        } else items.push({ t: "tool", key: e.data.call_id, name: e.data.name, input: undefined, result });
         if (e.data.name === "ShareFile" && attachments.length) items.push({ t: "shared", key: `shared:${row.id}`, attachments });
         break;
       }
@@ -333,11 +333,12 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
           key: row.id,
           reason: e.data.reason,
           interrupted: e.data.interrupt !== undefined,
-          usage,
+          usage: meter.turn,
         });
         openTurn = undefined;
         break;
       case "model_cancelled":
+        compactingSince = undefined;
         note(row, "dim", "model call cancelled");
         break;
       case "error":
@@ -346,13 +347,20 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
         else if (e.data.compact) note(row, "dim", "context too long, compacting", e.data.message);
         else note(row, "error", `model error: ${e.data.message}`);
         break;
+      case "compaction_started":
+        compactingSince = millis(row.ts);
+        if (shown === "all") note(row, "dim", "compaction started");
+        break;
       case "compacted":
+        compactingSince = undefined;
         note(row, "dim", "context compacted", e.data.summary);
         break;
       case "compaction_failed":
+        compactingSince = undefined;
         note(row, "error", `compaction failed: ${e.data.message}`);
         break;
       case "player_attached":
+        compactingSince = undefined;
         note(
           row,
           "dim",
@@ -418,7 +426,7 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity"): 
         note(row, "dim", (e as { kind: string }).kind);
     }
   }
-  return { items, openTurn };
+  return { items, openTurn, meter, compactingSince: openTurn === undefined ? undefined : compactingSince };
 }
 
 /** What a starting session waits on before its turn: its machine (the player's VM, until it

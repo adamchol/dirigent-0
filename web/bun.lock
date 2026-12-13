@@ -12,6 +12,7 @@
         "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
         "class-variance-authority": "^0.7.1",
         "cn": "^0.5.2",
+        "diff": "^8.0.4",
         "lucide-react": "^1.70.0",
         "motion": "^14.10.1",
         "react": "^19.3.1",

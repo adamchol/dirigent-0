@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 
 import { Code, Diff, languageOf } from "./Code.tsx";
+import { numbered } from "./changes.ts";
 
 type Input = Record<string, unknown>;
 
@@ -43,33 +44,24 @@ function line(s: string, max = 72): string {
 export interface ToolView {
   icon: ReactNode;
   title: ReactNode;
-  /** A short fact beside the title, e.g. the lines changed. */
-  meta?: string;
 }
 
-export function describe(name: string, raw: unknown): ToolView {
+export function describe(name: string, raw: unknown, active = false): ToolView {
   const input = (raw && typeof raw === "object" ? raw : {}) as Input;
   const path = str(input.file_path);
   switch (name) {
     case "Bash":
-      return { icon: <TerminalIcon />, title: <>Ran <Mono>{line(str(input.command))}</Mono></> };
+      return { icon: <TerminalIcon />, title: str(input.description) || <>{active ? "Running" : "Ran"} <Mono>{line(str(input.command))}</Mono></> };
     case "Read":
-      return { icon: <FileTextIcon />, title: <>Read <Mono>{short(path)}</Mono></> };
+      return { icon: <FileTextIcon />, title: <>{active ? "Reading" : "Read"} <Mono>{short(path)}</Mono></> };
     case "Write":
-      return {
-        icon: <FilePlusIcon />,
-        title: <>Wrote <Mono>{short(path)}</Mono></>,
-        meta: `${str(input.content).split("\n").length} lines`,
-      };
-    case "Edit": {
-      const removed = str(input.old_string).split("\n").length;
-      const added = str(input.new_string).split("\n").length;
-      return { icon: <FilePenIcon />, title: <>Edited <Mono>{short(path)}</Mono></>, meta: `+${added} −${removed}` };
-    }
+      return { icon: <FilePlusIcon />, title: <>{active ? "Writing" : "Wrote"} <Mono>{short(path)}</Mono></> };
+    case "Edit":
+      return { icon: <FilePenIcon />, title: <>{active ? "Editing" : "Edited"} <Mono>{short(path)}</Mono></> };
     case "Grep":
-      return { icon: <SearchIcon />, title: <>Searched for <Mono>{line(str(input.pattern), 48)}</Mono></> };
+      return { icon: <SearchIcon />, title: <>{active ? "Searching for" : "Searched for"} <Mono>{line(str(input.pattern), 48)}</Mono></> };
     case "Glob":
-      return { icon: <FolderSearchIcon />, title: <>Found files <Mono>{str(input.pattern)}</Mono></> };
+      return { icon: <FolderSearchIcon />, title: <>{active ? "Finding files" : "Found files"} <Mono>{str(input.pattern)}</Mono></> };
     case "list_sessions":
       return { icon: <ListIcon />, title: "Listed sessions" };
     case "create_session":
@@ -85,24 +77,11 @@ export function describe(name: string, raw: unknown): ToolView {
   }
 }
 
-/** Read's output, `cat -n` style: its lines without their numbers, and the first number. */
-function numbered(content: string): { text: string; start: number } | null {
-  const lines = content.replace(/\n$/, "").split("\n");
-  const m = /^\s*(\d+)\t/.exec(lines[0] ?? "");
-  if (!m) return null;
-  const body: string[] = [];
-  for (const l of lines) {
-    const n = /^\s*\d+\t(.*)$/.exec(l);
-    if (!n) break; // the note after them ("[Showing lines …]")
-    body.push(n[1] ?? "");
-  }
-  return { text: body.join("\n"), start: Number(m[1]) };
-}
-
 /** A tool call opened: its input and result. */
 export function ToolDetail(props: {
   name: string;
   input: unknown;
+  before?: string;
   result?: { content: string; isError: boolean };
 }) {
   const input = (props.input && typeof props.input === "object" ? props.input : {}) as Input;
@@ -135,6 +114,7 @@ export function ToolDetail(props: {
       );
     }
     case "Write":
+      if (props.before) return <Diff before={props.before} after={str(input.content)} title={<><FilePenIcon /> {str(input.file_path)}</>} />;
       return (
         <div className="flex flex-col gap-2">
           <Code

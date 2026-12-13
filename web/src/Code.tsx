@@ -1,7 +1,8 @@
 // Code as the timeline shows it: shadcn's code block, highlighted by shiki (lib/highlighter.tsx)
 // as it streams in, with a title and a copy button; and a diff of two strings.
 
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
+import { changes } from "./changes.ts";
 
 import {
   CodeBlock,
@@ -83,10 +84,8 @@ export function Code(props: {
   );
 }
 
-/** An edit: the lines taken out, then those put in. */
 export function Diff(props: { before: string; after: string; title?: ReactNode }) {
-  const removed = props.before.split("\n");
-  const added = props.after.split("\n");
+  const rows = useMemo(() => changes(props.before, props.after).rows(), [props.before, props.after]);
   return (
     <CodeBlock size="sm">
       {props.title !== undefined && (
@@ -95,15 +94,8 @@ export function Diff(props: { before: string; after: string; title?: ReactNode }
         </CodeBlockHeader>
       )}
       <CodeBlockContent className="max-h-96">
-        {removed.map((line, i) => (
-          <CodeBlockLine key={`-${i}`} variant="removed">
-            {line}
-          </CodeBlockLine>
-        ))}
-        {added.map((line, i) => (
-          <CodeBlockLine key={`+${i}`} variant="added">
-            {line}
-          </CodeBlockLine>
+        {rows.map((line, i) => (
+          <CodeBlockLine key={i} variant={line.kind} className="pl-5!">{line.text}</CodeBlockLine>
         ))}
       </CodeBlockContent>
     </CodeBlock>

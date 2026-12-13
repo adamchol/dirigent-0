@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { pendingInputs, attached, attachedBefore, callStart, contextSize, logStart, PAGE, startup, streamed, timeline, titles, type EventRow } from "./events.ts";
+import { pendingInputs, attached, attachedBefore, callStart, logStart, PAGE, startup, streamed, timeline, titles, type EventRow } from "./events.ts";
 
 let offset = 0;
 
@@ -52,6 +52,38 @@ function row(id: string, kind: string, data?: unknown, author = "player:p"): Eve
 }
 
 const usage = (input: number, output: number) => ({ input, output, cache_read: 0, cache_write: 0 });
+
+test("compaction is live across retries, not a permanent activity entry", () => {
+  const rows = [
+    row("t", "turn_started", { input: "m" }),
+    row("c", "compaction_started"),
+    row("retry", "error", { message: "busy", retry_in_ms: 1000 }),
+  ];
+  rows[1]!.ts = new Date(12345);
+  expect(timeline(rows).compactingSince).toBe(12345);
+  expect(timeline(rows, "conversation").compactingSince).toBe(12345);
+  expect(timeline(rows).items.some(item => item.key === "c")).toBe(false);
+  const done = row("done", "compacted", { summary: "shorter", first_kept: "m", usage: usage(5, 1) });
+  expect(timeline([...rows, done]).items.at(-1)).toMatchObject({ text: "context compacted", detail: "shorter" });
+  for (const end of [done, row("f", "compaction_failed", { message: "failed" }), row("cancel", "model_cancelled"),
+    row("end", "turn_ended", { reason: "aborted" }), row("stop", "player_detached", { epoch: 1 }),
+    row("fail", "player_failed", { epoch: 1, error: "lost" }), row("next", "turn_started", { input: "m2" })]) {
+    expect(timeline([...rows, end]).compactingSince).toBeUndefined();
+  }
+});
+
+test("file comparisons respect workspace boundaries and distinct calls with reused IDs", () => {
+  const write = (id: string, created: boolean) => [
+    row(id, "assistant_message", {
+      content: [{ type: "tool_call", id: "c", name: "Write", input: { file_path: "file", content: id } }], usage: usage(1, 1),
+    }),
+    row(`r${id}`, "tool_result", { call_id: "c", name: "Write", content: "ok", is_error: false, meta: { created } }),
+  ];
+  const { items } = timeline([...write("one", true), ...write("two", false), row("p", "player_attached", { epoch: 2 }), ...write("three", false)]);
+  const tools = items.filter(i => i.t === "tool");
+  expect(tools.map(t => t.before)).toEqual(["", "one", undefined]);
+  expect(new Set(tools.map(t => t.key)).size).toBe(3);
+});
 
 test("a tool call is shown with its result, and the turn ends with its usage", () => {
   const t = timeline([
@@ -176,8 +208,12 @@ test("the context is the last model call's input and output", () => {
       stop_reason: { reason: "end_turn" },
       usage: { input, output, cache_read: cached, cache_write: 0 },
     });
-  expect(contextSize([])).toBe(0);
-  expect(contextSize([call("a", 100, 0, 10), call("b", 20, 110, 5), row("e", "turn_ended", { reason: "completed" })])).toBe(135);
+  expect(timeline([]).meter.context).toBeUndefined();
+  const rows = [call("a", 100, 0, 10), call("b", 20, 110, 5), row("e", "turn_ended", { reason: "completed" })];
+  expect(timeline(rows).meter.context?.used).toBe(135);
+  const { meter } = timeline([...rows, row("c", "compacted", { summary: "short", usage: usage(150, 5) })]);
+  expect(meter.context).toBeUndefined();
+  expect(meter.session).toMatchObject({ calls: 3, input: 270, output: 20, cache_read: 110, compactions: 1 });
 });
 
 test("a title is a note, a held one a rename, and the latest per session names it", () => {
