@@ -29,6 +29,7 @@ impl Fold {
         match ev {
             Event::UserMessage { .. }
             | Event::SessionUpdate { .. }
+            | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. } => {
                 let text = ev.as_message();
                 self.queued.push((id.to_string(), text));
@@ -71,6 +72,7 @@ impl Fold {
             | Event::Titled { .. }
             | Event::FilesChanged { .. }
             | Event::MemoryChanged { .. }
+            | Event::InputRequested { .. }
             | Event::SecretsChanged { .. }
             | Event::Imported { .. }
             | Event::ModelChanged { .. } => Some(ev.clone()),

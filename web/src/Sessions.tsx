@@ -68,7 +68,7 @@ import * as machine from "./machine.ts";
 import { DEFAULT_SETTINGS, ModelPicker } from "./ModelPicker.tsx";
 import { useTitles } from "./Rename.tsx";
 import type { Named } from "./events.ts";
-import { ACTIVITY_QUERY, millis, type ActivityRow } from "./events.ts";
+import { ACTIVITY_QUERY, INPUT_QUERY, pendingInputs, millis, type ActivityRow, type InputRow } from "./events.ts";
 
 const POLL_MS = 2000;
 
@@ -351,6 +351,8 @@ export function SessionsSidebar(props: {
 }) {
   const [filter, setFilter] = useState("");
   const sorted = useByActivity(props.sessions.list);
+  const inputs = useLiveQuery<InputRow & Record<string, unknown>>(INPUT_QUERY);
+  const pending = useMemo(() => pendingInputs(inputs.rows), [inputs.rows]);
   const titles = useTitles();
   const wanted = filter.trim().toLowerCase();
   const shown = sorted.filter((s) =>
@@ -380,11 +382,11 @@ export function SessionsSidebar(props: {
             ))}
           </div>
         )}
-        <SessionItems list={mine} titles={titles} {...props} />
+        <SessionItems pending={pending} list={mine} titles={titles} {...props} />
         {shared.length > 0 && (
           <>
             <span className="mt-3 mb-1 px-2 text-[11px] text-dim">Shared with you</span>
-            <SessionItems list={shared} titles={titles} {...props} />
+            <SessionItems pending={pending} list={shared} titles={titles} {...props} />
           </>
         )}
         {archived.length > 0 && (
@@ -398,7 +400,7 @@ export function SessionsSidebar(props: {
               <ChevronRightIcon className={cn("size-3 transition-transform", openArchived && "rotate-90")} />
               Archived ({archived.length})
             </button>
-            {openArchived && <SessionItems list={archived} titles={titles} {...props} />}
+            {openArchived && <SessionItems pending={pending} list={archived} titles={titles} {...props} />}
           </>
         )}
         <button
@@ -415,6 +417,7 @@ export function SessionsSidebar(props: {
 }
 
 function SessionItems(props: {
+  pending: ReadonlyMap<string, number>;
   list: SessionInfo[];
   titles: Map<string, Named>;
   rename: (id: string) => void;
@@ -457,7 +460,8 @@ function SessionItems(props: {
                 <StateDot info={s} />
                 <span className="flex min-w-0 flex-col">
                   <span className="truncate">{api.title(s, named)}</span>
-                  {named && <span className="truncate text-[11px] text-dim">{api.place(s)}</span>}
+                  {props.pending.has(s.id) ? <span className="text-xs text-primary-text">Input needed</span> :
+                    named && <span className="truncate text-[11px] text-dim">{api.place(s)}</span>}
                 </span>
                 <span className="sr-only">, {STATE_NAMES[st]}</span>
               </button>

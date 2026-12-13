@@ -41,6 +41,7 @@ import {
 } from "@/components/ui/trace";
 import type { Item, Streamed, Tone, Usage } from "./events.ts";
 import type { Request } from "./Secrets.tsx";
+import { Questions, type Reply } from "./Questions.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { describe, ToolDetail } from "./Tools.tsx";
 import { Gallery } from "./Attachments.tsx";
@@ -80,6 +81,7 @@ export function Timeline(props: {
   streaming: readonly Streamed[];
   /** Answer a dirigent's request for a secret: its owner's only. */
   answer?: (request: Request, provided: boolean) => void;
+  reply?: Reply;
 }) {
   const list = blocks(props.items);
   const last = list[list.length - 1];
@@ -97,7 +99,7 @@ export function Timeline(props: {
             animate={SETTLED}
             transition={{ duration: 0.35, ease: EASE }}
           >
-            <Entry block={block} running={props.running} sending={props.sending} me={props.me} answer={props.answer} />
+            <Entry block={block} running={props.running} sending={props.sending} me={props.me} answer={props.answer} reply={props.reply} />
           </motion.div>
         </MessageScrollerItem>
       ))}
@@ -220,6 +222,7 @@ function Entry(props: {
   sending: ReadonlySet<string>;
   me: string;
   answer?: (request: Request, provided: boolean) => void;
+  reply?: Reply;
 }) {
   const b = props.block;
   switch (b.t) {
@@ -309,6 +312,8 @@ function Entry(props: {
       );
     case "turn":
       return <TurnMarker reason={b.reason} interrupted={b.interrupted} usage={b.usage} />;
+    case "question":
+      return <Questions item={b} reply={props.reply} />;
     case "request":
       return <SecretRequest request={b} answer={props.answer} />;
     case "note":
@@ -452,6 +457,8 @@ function SecretRequest(props: { request: Request; answer?: (request: Request, pr
           {r.answer === "provided" ? <CheckIcon className="size-3.5" /> : <XIcon className="size-3.5" />}
           {r.answer === "provided" ? "Provided" : "Declined"}
         </p>
+      ) : !r.result || (!r.requestId && r.result.awaitRequest) ? (
+        <p className="text-muted-foreground">Request not active.</p>
       ) : props.answer ? (
         <div className="flex gap-2">
           <Button size="sm" onClick={() => props.answer!(r, true)}>

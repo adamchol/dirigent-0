@@ -13,6 +13,7 @@ pub mod edit;
 mod fetch;
 pub mod glob;
 pub mod grep;
+pub(crate) mod input;
 pub mod read;
 pub mod search;
 pub mod write;
@@ -221,6 +222,8 @@ impl Registry {
             Arc::new(glob::Glob),
             Arc::new(grep::Grep),
             Arc::new(fetch::WebFetch),
+            Arc::new(input::AskUser),
+            Arc::new(crate::dirigent::RequestSecret(None)),
         ])
     }
 

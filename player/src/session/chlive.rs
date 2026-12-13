@@ -1094,6 +1094,47 @@ mod e2e {
     }
 
     #[tokio::test]
+    async fn e2e_coder_yields_for_input_and_replays_answers_after_restart() {
+        let Some(stack) = stack() else { return };
+        let session = new_session(&stack).await;
+        let user = User::new(&stack, &session);
+        let player = start(&stack, &session).await;
+        user.say(r#"!!ask_user {"questions":[{"question":"Which branch?"}]}"#)
+            .await;
+        let log = log_until(&stack, &session, |r| turns_ended(r) == 1).await;
+        assert_eq!(
+            log.iter().filter(|r| r.kind == "assistant_message").count(),
+            1
+        );
+        let request = log.iter().find(|r| r.kind == "input_requested").unwrap();
+        player.stop().await;
+        user.send(Event::QuestionAnswered {
+            call: request.id.clone(),
+            text: "Use staging".into(),
+        })
+        .await;
+        let player = start(&stack, &session).await;
+        let log = log_until(&stack, &session, |r| turns_ended(r) == 2).await;
+        assert!(log
+            .iter()
+            .any(|r| r.kind == "assistant_message" && r.data.contains("Use staging")));
+        user.say(r#"!!request_secret {"name":"TEST_TOKEN","why":"Publish"}"#)
+            .await;
+        let log = log_until(&stack, &session, |r| turns_ended(r) == 3).await;
+        let requests: Vec<_> = log.iter().filter(|r| r.kind == "input_requested").collect();
+        assert_eq!(requests.len(), 2);
+        user.send(Event::SecretAnswered {
+            session: session.clone(),
+            name: "TEST_TOKEN".into(),
+            provided: false,
+            call: requests[1].id.clone(),
+        })
+        .await;
+        log_until(&stack, &session, |r| turns_ended(r) == 4).await;
+        player.stop().await;
+    }
+
+    #[tokio::test]
     async fn e2e_a_dirigent_asks_for_secrets_only_for_its_owners_sessions_and_hears_the_answer() {
         let Some(stack) = stack() else { return };
         let dirigent = put_session(&stack, serde_json::json!({ "part": "dirigent" })).await;
