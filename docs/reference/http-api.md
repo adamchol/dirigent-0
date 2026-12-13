@@ -36,6 +36,8 @@ they're rows written into the session's log through chlive. See [Events](events.
 |---|---|---|---|
 | `GET /sessions` | | `[SessionInfo]`: the sessions you own or view | any |
 | `GET /sessions/{id}` | | `SessionInfo` | owner, viewer |
+| `GET /sessions/{id}/draft` | | Unsent text as a JSON string; empty if none | owner |
+| `PUT /sessions/{id}/draft` | `{"before", "text"}` | `204` saved (empty clears); `409` if the previous text differs; `400` for invalid text or more than 256 KiB | owner |
 | `PUT /sessions/{id}` | `NewSession` (below) | `201` made, `200` existed with the same spec; `409` another spec; `403` someone else's; `422` over the limits, a dirigent with a source, or no working ChatGPT link | you become the owner |
 | `DELETE /sessions/{id}` | | `202`: deleted in the background. `409` unless archived. | owner |
 | `POST /sessions/{id}/start` | | `204`. `409` archived, being imported, or on a host that isn't connected. | owner |
