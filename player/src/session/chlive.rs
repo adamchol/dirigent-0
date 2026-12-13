@@ -379,20 +379,20 @@ mod e2e {
             }
         };
         let mock = provider.clone();
-        let make = move |s: &dirigent_protocol::control::Settings| {
-            Ok(Model {
-                settings: s.clone(),
+        let make: crate::agent::MakeModel = Box::new(move |settings| {
+            Box::pin(std::future::ready(Ok(Model {
+                settings,
                 provider: mock.clone(),
                 context_window: 1_000_000,
                 title_model: "mock".into(),
                 title_effort: None,
-            })
-        };
+            })))
+        });
         let mut agent = Agent {
             system: "sys",
             models: Models {
                 settings: lease.settings(),
-                make: Box::new(make),
+                make,
             },
             tools: Arc::new(tools),
             workdir,
@@ -826,6 +826,7 @@ mod e2e {
             }],
             stop_reason: dirigent_protocol::StopReason::EndTurn,
             usage: Default::default(),
+            call: None,
         };
         let e = insert(&owner, forged).await.unwrap_err();
         assert!(e.message.contains("kind"), "{e}");

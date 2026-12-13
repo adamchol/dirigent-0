@@ -1059,6 +1059,7 @@ mod tests {
         let now = Settings {
             model: "claude-sonnet-5".into(),
             effort: Some(Effort::High),
+            context_limit: Some(200_000),
             provider: Default::default(),
         };
         // nothing asked of either
@@ -1093,6 +1094,7 @@ mod tests {
             content: vec![ContentBlock::Text { text: t.into() }],
             stop_reason: stop,
             usage: Usage::default(),
+            call: None,
         };
         let tool = |ok: bool| Event::ToolResult {
             call_id: "c".into(),

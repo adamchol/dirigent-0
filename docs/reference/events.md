@@ -62,7 +62,7 @@ Who may write which kinds is enforced by chlive: owners write `user_message`, `u
 | `turn_started` | `input` | A turn began, from the input row `input`. |
 | `steered` | `input` | The input `input` joined the running turn. |
 | `model_delta` | streamed deltas | Part of a reply as it streams. |
-| `assistant_message` | `content`, `stop_reason`, `usage` | A finished reply: text, thinking and tool calls, and its token usage (input, output, cache reads and writes). |
+| `assistant_message` | `content`, `stop_reason`, `usage`, `call`? (model, context_window, compact_at?) | A finished reply: text, thinking and tool calls, and its token usage (input, output, cache reads and writes). |
 | `model_cancelled` | | A model call was cancelled. |
 | `tool_result` | `call_id`, `name`, `content`, `is_error`, `meta` | A tool's result, secrets redacted. |
 | `error` | `message`, `retry_in_ms`?, `compact`? | A model call failed: it will be retried in `retry_in_ms`, or the conversation compacted (`compact`), or neither (the turn fails). |
@@ -72,7 +72,8 @@ Who may write which kinds is enforced by chlive: owners write `user_message`, `u
 
 | Kind | Fields | |
 |---|---|---|
-| `compacted` | `summary`, `first_kept`, `usage` | Everything before the event `first_kept` is replaced by `summary`. |
+| `compaction_started` | | The player started summarizing the context. Ends with `compacted`, `compaction_failed` or `model_cancelled`. |
+| `compacted` | `summary`, `first_kept`, `usage`, `call`? (model, context_window, compact_at?) | Everything before the event `first_kept` is replaced by `summary`. |
 | `compaction_failed` | `message` | |
 | `titled` | `title`, `description`, `hold`? | The session's name; `hold` (the owner's) stops the agent renaming it. |
 | `imported` | `from`, `session`, `cwd`, `first`, `last` | The conversation before it came from another agent's session (`claude-code`, `codex`), from `first` to `last`. |

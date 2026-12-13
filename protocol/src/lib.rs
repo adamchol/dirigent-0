@@ -59,6 +59,15 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+/// What actually served a call: the session can switch models while it's in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallInfo {
+    pub model: String,
+    pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at: Option<u64>,
+}
+
 /// One streaming piece of a model reply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -177,6 +186,8 @@ pub enum Event {
         content: Vec<ContentBlock>,
         stop_reason: StopReason,
         usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<CallInfo>,
     },
     /// From the model task: the call was cancelled before it finished.
     ModelCancelled,
@@ -190,6 +201,8 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         compact: bool,
     },
+    /// From the player: summarizing the context until Compacted, CompactionFailed or ModelCancelled.
+    CompactionStarted,
     /// From the player (or an importer): `summary` replaces the conversation before the handled
     /// event `first_kept`, which is kept as it was along with everything after it; when
     /// `first_kept` is this event's own id, all of it. `usage` is the summary call's.
@@ -197,6 +210,8 @@ pub enum Event {
         summary: String,
         first_kept: String,
         usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<CallInfo>,
     },
     /// From the player: no summary came of the context; the turn goes on without one.
     CompactionFailed { message: String },
@@ -308,6 +323,7 @@ impl Event {
         "assistant_message",
         "model_cancelled",
         "error",
+        "compaction_started",
         "compacted",
         "compaction_failed",
         "session_update",
@@ -413,6 +429,7 @@ mod tests {
             | Event::AssistantMessage { .. }
             | Event::ModelCancelled
             | Event::Error { .. }
+            | Event::CompactionStarted
             | Event::Compacted { .. }
             | Event::CompactionFailed { .. }
             | Event::SessionUpdate { .. }
@@ -472,6 +489,7 @@ mod tests {
                 content: vec![],
                 stop_reason: StopReason::EndTurn,
                 usage,
+                call: None,
             },
             Event::ModelCancelled,
             Event::Error {
@@ -479,10 +497,12 @@ mod tests {
                 retry_in_ms: None,
                 compact: false,
             },
+            Event::CompactionStarted,
             Event::Compacted {
                 summary: s(),
                 first_kept: s(),
                 usage,
+                call: None,
             },
             Event::CompactionFailed { message: s() },
             Event::SessionUpdate {

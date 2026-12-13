@@ -1090,6 +1090,9 @@ async fn put_model(
     if settings.model.trim().is_empty() {
         return Err((StatusCode::UNPROCESSABLE_ENTITY, "no model".into()));
     }
+    settings
+        .check_context_limit()
+        .map_err(|why| (StatusCode::UNPROCESSABLE_ENTITY, why))?;
     payable(control, settings.provider, &caller).await?;
     match control.store.amend(id, &settings).await {
         Ok(true) => {}
@@ -4814,8 +4817,7 @@ mod e2e {
         assert_eq!(ws.tokens.clone().unwrap().openai, None);
         let path = format!("/sessions/{s}/model");
         let put = reqwest::Method::PUT;
-        let gpt =
-            serde_json::json!({ "model": "gpt-test", "effort": "high", "provider": "chatgpt" });
+        let gpt = serde_json::json!({ "model": "gpt-test", "effort": "high", "provider": "chatgpt", "context_limit": 200000 });
 
         // not theirs, no model, no plan linked: refused, and the player hears nothing
         let (status, _) = send_json(&base, &new_user(), put.clone(), &path, gpt.clone()).await;
@@ -4832,6 +4834,7 @@ mod e2e {
         assert_eq!(status, reqwest::StatusCode::NO_CONTENT);
         let to_gpt = Settings {
             model: "gpt-test".into(),
+            context_limit: Some(200_000),
             effort: Some(dirigent_protocol::control::Effort::High),
             provider: Provider::Chatgpt,
         };
@@ -4840,6 +4843,7 @@ mod e2e {
         let (_, info) = get_json(&base, &user, &format!("/sessions/{s}")).await;
         assert_eq!(info["spec"]["model"], "gpt-test");
         assert_eq!(info["spec"]["provider"], "chatgpt");
+        assert_eq!(info["spec"]["context_limit"], 200_000);
 
         // back to Claude, thinking none; the next player starts with it
         let claude = serde_json::json!({ "model": "claude-test", "effort": null });
@@ -4847,6 +4851,7 @@ mod e2e {
         assert_eq!(status, reqwest::StatusCode::NO_CONTENT);
         let to_claude = Settings {
             model: "claude-test".into(),
+            context_limit: None,
             effort: None,
             provider: Provider::Anthropic,
         };

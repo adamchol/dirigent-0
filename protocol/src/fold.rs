@@ -66,6 +66,7 @@ impl Fold {
             | Event::AssistantMessage { .. }
             | Event::ModelCancelled
             | Event::Error { .. }
+            | Event::CompactionStarted
             | Event::Compacted { .. }
             | Event::CompactionFailed { .. }
             | Event::ToolResult { .. }

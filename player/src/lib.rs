@@ -4,6 +4,7 @@
 mod agent;
 mod checkpoints;
 mod compact;
+mod context;
 mod dirigent;
 mod history;
 mod hook;
@@ -42,7 +43,7 @@ use crate::session::chlive::ChliveSession;
 use crate::session::control::Lease;
 use crate::session::Session;
 use crate::tools::Registry;
-use dirigent_protocol::control::{Part, Provider as ModelProvider, SessionSpec, Settings};
+use dirigent_protocol::control::{Part, Provider as ModelProvider, SessionSpec};
 use dirigent_protocol::Event;
 
 pub use crate::session::control::channel as control_channel;
@@ -148,9 +149,8 @@ pub struct Args {
     #[arg(long, env = "DIRIGENT_STATE_DIR")]
     state_dir: Option<PathBuf>,
 
-    /// The model's context window in tokens; the context is compacted at 85% of it. Without
-    /// it, the provider's: Claude's 200k, or the 272k GPT models take in.
-    #[arg(long, env = "DIRIGENT_CONTEXT_WINDOW")]
+    /// Override context window discovery in tokens. Sessions may cap it further.
+    #[arg(long, env = "DIRIGENT_CONTEXT_WINDOW", value_parser = clap::value_parser!(u64).range(1..=4_294_967_295))]
     context_window: Option<u64>,
 
     /// The model that names the session (after its first message and each compaction).
@@ -466,42 +466,39 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
 /// What makes the session's [`Model`] of its settings, with the lease's credentials for either
 /// provider (control sends the one the settings pay with). With `--mock`, the same mock always.
-#[allow(clippy::type_complexity)]
-fn model_maker(
-    cli: &'static Args,
-    lease: &Lease,
-    session: String,
-) -> Box<dyn Fn(&Settings) -> anyhow::Result<Model> + Send + Sync> {
+fn model_maker(cli: &'static Args, lease: &Lease, session: String) -> agent::MakeModel {
     let (key, plan) = (lease.anthropic_key(), lease.plan_tokens());
     let mock: Option<Arc<dyn Provider>> = cli
         .mock
         .then(|| Arc::new(provider::mock::MockProvider::long()) as Arc<dyn Provider>);
-    Box::new(move |settings: &Settings| {
-        let provider: Arc<dyn Provider> = match (&mock, settings.provider) {
-            (Some(mock), _) => mock.clone(),
-            (None, ModelProvider::Anthropic) => Arc::new(
-                provider::genai::GenaiProvider::anthropic(key.clone(), cli.base_url.clone())?,
-            ),
-            (None, ModelProvider::Chatgpt) => Arc::new(provider::genai::GenaiProvider::chatgpt(
-                plan.clone(),
-                cli.openai_base_url.clone(),
-                session.clone(),
-            )?),
-        };
-        let context_window = cli.context_window.unwrap_or(match settings.provider {
-            ModelProvider::Anthropic => 200_000,
-            ModelProvider::Chatgpt => 272_000,
-        });
-        let (title_model, title_effort) = match settings.provider {
-            ModelProvider::Anthropic => ("claude-haiku-5-5".to_string(), None),
-            ModelProvider::Chatgpt => (settings.model.clone(), Some(Effort::Low)),
-        };
-        Ok(Model {
-            settings: settings.clone(),
-            provider,
-            context_window,
-            title_model: cli.title_model.clone().unwrap_or(title_model),
-            title_effort,
+    Box::new(move |settings| {
+        let (key, plan, session, mock) = (key.clone(), plan.clone(), session.clone(), mock.clone());
+        Box::pin(async move {
+            let context_window = context::window(cli, &settings, &key, &plan).await;
+            let provider: Arc<dyn Provider> = match (mock, settings.provider) {
+                (Some(mock), _) => mock,
+                (None, ModelProvider::Anthropic) => Arc::new(
+                    provider::genai::GenaiProvider::anthropic(key, cli.base_url.clone())?,
+                ),
+                (None, ModelProvider::Chatgpt) => {
+                    Arc::new(provider::genai::GenaiProvider::chatgpt(
+                        plan,
+                        cli.openai_base_url.clone(),
+                        session,
+                    )?)
+                }
+            };
+            let (title_model, title_effort) = match settings.provider {
+                ModelProvider::Anthropic => ("claude-haiku-5-5".to_string(), None),
+                ModelProvider::Chatgpt => (settings.model.clone(), Some(Effort::Low)),
+            };
+            Ok(Model {
+                settings,
+                provider,
+                context_window,
+                title_model: cli.title_model.clone().unwrap_or(title_model),
+                title_effort,
+            })
         })
     })
 }

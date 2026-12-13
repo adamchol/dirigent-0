@@ -155,6 +155,11 @@ mod tests {
                     },
                 ],
                 stop_reason: StopReason::ToolUse,
+                call: Some(crate::CallInfo {
+                    model: "gpt-5.5".into(),
+                    context_window: 272_000,
+                    compact_at: Some(244_800),
+                }),
                 usage: Usage {
                     input: 1,
                     output: 2,
@@ -173,9 +178,15 @@ mod tests {
                 retry_in_ms: None,
                 compact: true,
             },
+            Event::CompactionStarted,
             Event::Compacted {
                 summary: "s".into(),
                 first_kept: "e7".into(),
+                call: Some(crate::CallInfo {
+                    model: "gpt-5.5".into(),
+                    context_window: 272_000,
+                    compact_at: Some(244_800),
+                }),
                 usage: Usage {
                     input: 1,
                     output: 2,
@@ -209,6 +220,7 @@ mod tests {
                     model: "gpt-5.5".into(),
                     effort: None,
                     provider: crate::control::Provider::Chatgpt,
+                    context_limit: Some(200_000),
                 },
             },
             Event::TurnEnded {
