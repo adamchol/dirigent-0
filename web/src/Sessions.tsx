@@ -5,14 +5,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLiveQuery } from "@chlive/client/react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  CirclePauseIcon,
   ArchiveIcon,
   ArchiveRestoreIcon,
   BotIcon,
-  BrainIcon,
   ChevronRightIcon,
   CodeIcon,
   CopyIcon,
-  CpuIcon,
   EllipsisIcon,
   FolderDownIcon,
   GitBranchIcon,
@@ -118,8 +117,14 @@ const STATE_NAMES = { active: "running", away: "its player away", idle: "idle" }
 
 /** A session's state as a small dot: the accent, haloed, while a player runs it; grey while its
  * player's away; a ring while idle. */
-export function StateDot({ info, className = "" }: { info: SessionInfo; className?: string }) {
+export function StateDot({ info, pending, className = "" }: { info: SessionInfo; pending?: boolean; className?: string }) {
+  if (pending) return <CirclePauseIcon aria-label="Input needed" className="size-3.5 shrink-0 text-amber-500" />;
   return <span aria-hidden="true" className={cn("inline-block size-1.5 shrink-0 rounded-full", DOTS[api.state(info)], className)} />;
+}
+
+export function usePendingInputs() {
+  const inputs = useLiveQuery<InputRow & Record<string, unknown>>(INPUT_QUERY);
+  return useMemo(() => pendingInputs(inputs.rows), [inputs.rows]);
 }
 
 /** Run `f`, then show what it changed; or say why it failed. */
@@ -244,8 +249,6 @@ export function SessionMenu(props: {
   openLocally: () => void;
   secrets: () => void;
   remove: () => void;
-  switchModel: () => void;
-  changeMachine: () => void;
 }) {
   const { info, who, changed } = props;
   const owner = info?.role === "owner";
@@ -253,12 +256,12 @@ export function SessionMenu(props: {
   return (
     <>
       {owner && idle && !info?.archived && (
-        <Button size="sm" onClick={act("Not started", () => api.start(who, props.id), changed)}>
+        <Button id="start-session" size="sm" onClick={act("Not started", () => api.start(who, props.id), changed)}>
           <PlayIcon /> Start
         </Button>
       )}
       <DropdownMenu>
-        <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" />}>
+        <DropdownMenuTrigger render={<Button id="session-menu" size="icon-sm" variant="ghost" />}>
           <EllipsisIcon />
           <span className="sr-only">Session</span>
         </DropdownMenuTrigger>
@@ -276,16 +279,6 @@ export function SessionMenu(props: {
             {owner && (
               <DropdownMenuItem onClick={props.secrets}>
                 <LockKeyholeIcon /> Secrets
-              </DropdownMenuItem>
-            )}
-            {owner && (
-              <DropdownMenuItem onClick={props.switchModel}>
-                <BrainIcon /> Model
-              </DropdownMenuItem>
-            )}
-            {owner && info && !info.environment && !info.archived && (
-              <DropdownMenuItem onClick={props.changeMachine}>
-                <CpuIcon /> Machine
               </DropdownMenuItem>
             )}
             <DropdownMenuItem onClick={props.openLocally}>
@@ -335,7 +328,7 @@ export function useByActivity(list: SessionInfo[]): SessionInfo[] {
   }, [activity.rows, list]);
 }
 
-/** The sessions, by title: a filter, the user's, and those shared with them. */
+/** The user's sessions by status, then shared and archived sessions. */
 export function SessionsSidebar(props: {
   sessions: Polled;
   selected: string;
@@ -349,31 +342,18 @@ export function SessionsSidebar(props: {
   account: React.ReactNode;
   className?: string;
 }) {
-  const [filter, setFilter] = useState("");
   const sorted = useByActivity(props.sessions.list);
-  const inputs = useLiveQuery<InputRow & Record<string, unknown>>(INPUT_QUERY);
-  const pending = useMemo(() => pendingInputs(inputs.rows), [inputs.rows]);
+  const pending = usePendingInputs();
   const titles = useTitles();
-  const wanted = filter.trim().toLowerCase();
-  const shown = sorted.filter((s) =>
-    [api.title(s, titles.get(s.id)), api.place(s)].some((t) => t.toLowerCase().includes(wanted)),
-  );
-  const mine = shown.filter((s) => s.role === "owner" && !s.archived);
-  const shared = shown.filter((s) => s.role !== "owner" && !s.archived);
-  const archived = shown.filter((s) => s.archived);
+  const mine = sorted.filter((s) => s.role === "owner" && !s.archived);
+  const shared = sorted.filter((s) => s.role !== "owner" && !s.archived);
+  const archived = sorted.filter((s) => s.archived);
   const [openArchived, setOpenArchived] = useState(false);
   return (
-    <nav aria-label="Sessions" className={cn("flex w-58 shrink-0 flex-col gap-2 bg-panel p-2", props.className)}>
-      <label htmlFor="filter" className="sr-only">
-        Filter sessions
-      </label>
-      <Input
-        id="filter"
-        value={filter}
-        onChange={(e) => setFilter(e.target.value)}
-        placeholder="Filter sessions"
-        className="h-7 border-0 bg-secondary px-2 text-xs shadow-none md:text-xs dark:bg-secondary"
-      />
+    <nav aria-label="Sessions" className={cn("flex w-58 shrink-0 flex-col gap-2 bg-panel p-2.5", props.className)}>
+      <Button type="button" variant="secondary" onClick={props.create} className="h-10 shrink-0 justify-start gap-2.5 px-2.5 md:h-9">
+        <PlusIcon className="size-4" /> New session
+      </Button>
       <div className="-mx-1 flex min-h-0 flex-1 flex-col overflow-y-auto px-1">
         {!props.sessions.listed && sorted.length === 0 && (
           <div className="flex flex-col gap-1">
@@ -382,7 +362,13 @@ export function SessionsSidebar(props: {
             ))}
           </div>
         )}
-        <SessionItems pending={pending} list={mine} titles={titles} {...props} />
+        {(["Running", "Needs attention", "Idle"] as const).map(group => {
+          const list = mine.filter(s => group === (pending.has(s.id) ? "Needs attention" : s.player ? "Running" : "Idle"));
+          return list.length > 0 && <div key={group}>
+            <h2 className="mt-4 mb-1 px-2.5 text-xs font-medium text-dim">{group} <span className="ml-1 font-normal">{list.length}</span></h2>
+            <SessionItems pending={pending} list={list} titles={titles} {...props} />
+          </div>;
+        })}
         {shared.length > 0 && (
           <>
             <span className="mt-3 mb-1 px-2 text-[11px] text-dim">Shared with you</span>
@@ -403,13 +389,6 @@ export function SessionsSidebar(props: {
             {openArchived && <SessionItems pending={pending} list={archived} titles={titles} {...props} />}
           </>
         )}
-        <button
-          type="button"
-          onClick={props.create}
-          className="mt-1.5 flex h-7 shrink-0 items-center gap-1.5 rounded-[5px] px-2 text-left text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <PlusIcon className="size-3.5" /> New session
-        </button>
       </div>
       {props.account}
     </nav>
@@ -453,15 +432,16 @@ function SessionItems(props: {
                 title={named ? `${named.title}: ${named.description}` : api.place(s)}
                 aria-current={current ? "page" : undefined}
                 className={cn(
-                  "flex w-full items-center gap-2 rounded-[5px] py-1 pr-7 pl-2 text-left transition-colors",
+                  "flex w-full items-center gap-2.5 rounded-lg py-1.5 pr-7 pl-2.5 text-left transition-colors",
                   current ? "bg-accent text-strong" : "text-subtle hover:bg-accent/60 hover:text-foreground",
                 )}
               >
-                <StateDot info={s} />
+                <span className="flex w-3.5 shrink-0 justify-center"><StateDot info={s} pending={props.pending.has(s.id)} /></span>
                 <span className="flex min-w-0 flex-col">
                   <span className="truncate">{api.title(s, named)}</span>
-                  {props.pending.has(s.id) ? <span className="text-xs text-primary-text">Input needed</span> :
-                    named && <span className="truncate text-[11px] text-dim">{api.place(s)}</span>}
+                  {(named || props.pending.has(s.id)) && <span className="truncate text-xs text-dim">
+                    {named && api.place(s)}{props.pending.has(s.id) && (named ? " · Waiting" : "Input needed")}
+                  </span>}
                 </span>
                 <span className="sr-only">, {STATE_NAMES[st]}</span>
               </button>

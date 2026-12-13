@@ -1,17 +1,9 @@
-/** A session's machine: its fields, as it's made or changed, and the dialog changing it. */
+/** A session's machine: the shared fields and the composer form. */
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { PopoverTitle, PopoverDescription } from "@/components/ui/popover";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
@@ -33,7 +25,7 @@ export function MachineFields(props: {
   min?: Partial<Resources>;
 }) {
   return (
-    <div className="grid grid-cols-3 gap-4">
+    <div className="grid grid-cols-3 gap-2">
       {PARTS.map((m) => (
         <Field key={m.part}>
           <FieldLabel htmlFor={`machine-${m.part}`}>{m.label}</FieldLabel>
@@ -41,13 +33,14 @@ export function MachineFields(props: {
             <InputGroupInput
               id={`machine-${m.part}`}
               type="number"
+              className="min-w-0 px-2 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
               inputMode="numeric"
               min={props.min?.[m.part] ?? 1}
               max={props.limits[m.part]}
               value={props.shown(m.part)}
               onChange={(e) => props.type(m.part, e.target.value)}
             />
-            <InputGroupAddon align="inline-end">{m.unit}</InputGroupAddon>
+            <InputGroupAddon align="inline-end" className="pr-2 text-xs">{m.unit}</InputGroupAddon>
           </InputGroup>
         </Field>
       ))}
@@ -57,27 +50,25 @@ export function MachineFields(props: {
 
 /** Changing `info`'s machine: an idle session starts on it next; an active one moves to it once
  * its turn is done. Its disk only grows. */
-export function MachineDialog(props: { info?: SessionInfo; who: Who; changed: () => void; close: () => void }) {
+export function MachineForm(props: { info: SessionInfo; who: Who; changed: () => void; close: () => void }) {
   const { info } = props;
   const [machines, setMachines] = useState<Machines | null>(null);
   const [typed, setTyped] = useState<Partial<Record<keyof Resources, string>>>({});
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
-    if (!info) return;
-    setTyped({});
-    api.machines(props.who).then(setMachines, () => setMachines(null));
-    // as the session is when it's opened, not as it's polled meanwhile
-  }, [info?.id, props.who]);
+    api.machines(props.who).then(setMachines, () => setFailed(true));
+  }, [props.who]);
   // control's: its own, or the cluster's default as it is now
-  const current = info?.spec.resources ?? machines?.defaults;
+  const current = info.spec.resources ?? machines?.defaults;
   const shown = (part: keyof Resources) => typed[part] ?? String(current?.[part] ?? "");
   const chosen: Resources = { cpu: Number(shown("cpu")), memory: Number(shown("memory")), disk: Number(shown("disk")) };
   const same = current !== undefined && machine.same(chosen, current);
-  const active = info !== undefined && api.state(info) !== "idle";
+  const active = api.state(info) !== "idle";
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!info || !machines || !current) return;
+    if (busy || same || !machines || !current) return;
     const wrong =
       machine.wrong(chosen, machines.limits) ??
       (chosen.disk < current.disk ? `Disk: at least ${current.disk}, its workspace's now.` : null);
@@ -101,36 +92,22 @@ export function MachineDialog(props: { info?: SessionInfo; who: Who; changed: ()
   }
 
   return (
-    <Dialog open={info !== undefined} onOpenChange={(o) => !o && props.close()}>
-      <DialogContent className="sm:max-w-lg">
-        <form onSubmit={submit} className="flex flex-col gap-6">
-          <DialogHeader>
-            <DialogTitle>Machine</DialogTitle>
-            <DialogDescription>
-              {active
-                ? "It moves: its player stops once the turn running is done, and the next starts on the new machine, its workspace as it was checkpointed."
-                : "Its next start runs on it."}{" "}
-              The disk only grows.
-            </DialogDescription>
-          </DialogHeader>
-          {machines && current ? (
-            <MachineFields
-              shown={shown}
-              type={(part, value) => setTyped((t) => ({ ...t, [part]: value }))}
-              limits={machines.limits}
-              min={{ disk: current.disk }}
-            />
-          ) : (
-            <Spinner />
-          )}
-          <DialogFooter>
-            <DialogClose render={<Button type="button" variant="outline" />}>Cancel</DialogClose>
-            <Button type="submit" disabled={busy || same || !machines}>
-              {busy && <Spinner />} {active ? "Move" : "Change"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <form onSubmit={submit} className="flex flex-col gap-3">
+      <PopoverTitle>Machine</PopoverTitle>
+      {machines && current ? (
+        <MachineFields
+          shown={shown}
+          type={(part, value) => setTyped((t) => ({ ...t, [part]: value }))}
+          limits={machines.limits}
+          min={{ disk: current.disk }}
+        />
+      ) : failed ? <p role="alert">Could not load machine limits.</p> : <Spinner />}
+      <PopoverDescription className="text-xs">
+        {active ? "After this turn, the session moves with its checkpointed workspace." : "Changes apply on the next start."} Disk size can only increase.
+      </PopoverDescription>
+      <Button type="submit" size="sm" className="self-end" disabled={busy || same || !machines}>
+        {busy && <Spinner />} {active ? "Move" : "Change"}
+      </Button>
+    </form>
   );
 }

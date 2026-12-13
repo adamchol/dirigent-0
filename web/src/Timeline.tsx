@@ -2,8 +2,9 @@
 // text as Markdown, its thinking and tool calls as a trace, turns and the player's doings as
 // markers. Entries arriving after the first render come in with a short animation.
 
-import { useEffect, useState } from "react";
-import { motion } from "motion/react";
+import { memo, useEffect, useMemo, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { changes, summarize, type Step, type ToolStep } from "./changes.ts";
 import {
   BanIcon,
   BrainIcon,
@@ -15,6 +16,7 @@ import {
   ImportIcon,
   InfoIcon,
   KeyRoundIcon,
+  LayersIcon,
   MinimizeIcon,
   PlugIcon,
   RefreshCwIcon,
@@ -39,14 +41,14 @@ import {
   TraceLine,
   TraceTitle,
 } from "@/components/ui/trace";
-import type { Item, Streamed, Tone, Usage } from "./events.ts";
+import type { Item, Streamed, Tone } from "./events.ts";
+import type { Totals } from "./usage.ts";
+import { TurnUsage } from "./UsagePanel.tsx";
 import type { Request } from "./Secrets.tsx";
 import { Questions, type Reply } from "./Questions.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { describe, ToolDetail } from "./Tools.tsx";
 import { Gallery } from "./Attachments.tsx";
-
-type Step = Extract<Item, { t: "thinking" | "tool" }>;
 
 /** What the timeline shows, its model's thinking and tool calls in a row together. */
 type Block = Exclude<Item, Step> | { t: "steps"; key: string; steps: Step[] };
@@ -54,6 +56,7 @@ type Block = Exclude<Item, Step> | { t: "steps"; key: string; steps: Step[] };
 function blocks(items: readonly Item[]): Block[] {
   const out: Block[] = [];
   for (const item of items) {
+    if (item.t === "question" && (item.answered || (!item.requestId && !item.result?.isError))) continue;
     if (item.t === "thinking" || item.t === "tool") {
       const last = out[out.length - 1];
       if (last?.t === "steps") last.steps.push(item);
@@ -63,14 +66,15 @@ function blocks(items: readonly Item[]): Block[] {
   return out;
 }
 
-const ARRIVE = { opacity: 0, y: 10, filter: "blur(2px)" };
-const SETTLED = { opacity: 1, y: 0, filter: "blur(0px)" };
+const ARRIVE = { opacity: 0, y: 6 };
+const SETTLED = { opacity: 1, y: 0 };
 const EASE = [0.23, 1, 0.32, 1] as const;
 
 export function Timeline(props: {
   items: readonly Item[];
   /** The turn running, if one is. */
   running: boolean;
+  compactingSince?: number;
   /** The user's own messages chlive doesn't have yet. */
   sending: ReadonlySet<string>;
   /** Who looks: their messages aren't labelled. */
@@ -83,7 +87,8 @@ export function Timeline(props: {
   answer?: (request: Request, provided: boolean) => void;
   reply?: Reply;
 }) {
-  const list = blocks(props.items);
+  const reduce = useReducedMotion();
+  const list = useMemo(() => blocks(props.items), [props.items]);
   const last = list[list.length - 1];
   // the model's working when the turn's last shown thing isn't still running
   const thinking =
@@ -92,52 +97,47 @@ export function Timeline(props: {
     !(last?.t === "steps" && last.steps.some((s) => s.t === "tool" && !s.result));
   return (
     <>
-      {list.map((block) => (
+      {list.map((block, i) => (
         <MessageScrollerItem key={block.key}>
           <motion.div
-            initial={props.first.has(block.key) ? false : ARRIVE}
+            className="relative"
+            initial={reduce || props.first.has(block.key) ? false : ARRIVE}
             animate={SETTLED}
-            transition={{ duration: 0.35, ease: EASE }}
+            transition={{ duration: 0.2, ease: EASE }}
           >
+            {(block.t === "text" || block.t === "steps" || block.t === "question" || block.t === "request") &&
+              (!i || !["steps", "text", "question", "request"].includes(list[i - 1]!.t)) && (
+                <span className="absolute top-0.5 right-full mr-6 hidden text-sm text-subtle md:block">Dirigent</span>
+              )}
             <Entry block={block} running={props.running} sending={props.sending} me={props.me} answer={props.answer} reply={props.reply} />
           </motion.div>
         </MessageScrollerItem>
       ))}
       {props.streaming.length > 0 && (
         <MessageScrollerItem key="streaming">
-          <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25, ease: EASE }}>
+          <motion.div initial={reduce ? false : ARRIVE} animate={SETTLED} transition={{ duration: 0.16, ease: EASE }}>
             <Writing blocks={props.streaming} />
           </motion.div>
         </MessageScrollerItem>
       )}
-      {thinking && (
-        <MessageScrollerItem key="working">
-          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.15 }}>
-            <Trace>
-              <TraceLine status="running">
-                <TraceIcon>
-                  <Spinner />
-                </TraceIcon>
-                <TraceTitle>Working…</TraceTitle>
-              </TraceLine>
-            </Trace>
-          </motion.div>
-        </MessageScrollerItem>
-      )}
+      {props.compactingSince !== undefined ? (
+        <Progress label="Compacting context…" since={props.compactingSince} />
+      ) : thinking && <Progress label="Working…" />}
     </>
   );
 }
 
-/** What a starting session waits on (`events.startup`), with how long it has. */
-export function Startup(props: { label: string; since?: number }) {
+export function Progress(props: { label: string; since?: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
+    if (props.since === undefined) return;
+    setNow(Date.now());
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
-  }, []);
+  }, [props.since]);
   const secs = props.since === undefined ? undefined : Math.max(0, Math.floor((now - props.since) / 1000));
   return (
-    <MessageScrollerItem key="startup">
+    <MessageScrollerItem>
       <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.15 }}>
         <Trace>
           <TraceLine status="running">
@@ -182,7 +182,13 @@ function Writing({ blocks }: { blocks: readonly Streamed[] }) {
           </Message>
         ) : (
           <Trace key={group[0]!.key}>
-            {group.map((b) =>
+            {group.length > 2 && (
+              <TraceLine>
+                <TraceIcon><LayersIcon /></TraceIcon>
+                <TraceTitle>{group.length - 2} earlier {group.length === 3 ? "step" : "steps"}</TraceTitle>
+              </TraceLine>
+            )}
+            {group.slice(-2).map((b) =>
               b.t === "thinking" ? (
                 <TraceCollapsible key={b.key} defaultOpen>
                   <TraceCollapsibleTrigger>
@@ -205,7 +211,7 @@ function Writing({ blocks }: { blocks: readonly Streamed[] }) {
                   <TraceIcon>
                     <Spinner />
                   </TraceIcon>
-                  <TraceTitle>{describe(b.name, b.input).title}</TraceTitle>
+                  <TraceTitle>{describe(b.name, b.input, true).title}</TraceTitle>
                 </TraceLine>
               ) : null,
             )}
@@ -233,8 +239,8 @@ function Entry(props: {
       return (
         <Message>
           <MessageContent className="gap-1">
-            <MessageHeader className="gap-1 px-0 font-normal text-dim">
-              {b.via ? (
+            <MessageHeader className="gap-1 px-0 font-normal text-dim md:absolute md:top-0 md:right-full md:mr-6 md:w-24 md:flex-col md:items-end md:gap-0 md:text-right">
+              <span className="text-sm text-subtle">{b.via ? (
                 <span>
                   Dirigent{" "}
                   <a className="font-mono underline-offset-3 hover:underline" href={`#${b.via}`}>
@@ -247,8 +253,8 @@ function Entry(props: {
                 "You"
               ) : (
                 b.author.replace(/^user:/, "")
-              )}
-              <span>·</span>
+              )}</span>
+              <span className="md:hidden">·</span>
               {sending ? (
                 <span className="flex items-center gap-1">
                   <Spinner className="size-3" /> Sending
@@ -262,9 +268,7 @@ function Entry(props: {
               )}
             </MessageHeader>
             <Gallery files={b.attachments} />
-            {b.text && <Bubble variant="muted" className="w-full max-w-full">
-              <BubbleContent className="w-full rounded-md px-3 py-2 whitespace-pre-wrap text-strong">{b.text}</BubbleContent>
-            </Bubble>}
+            {b.text && <div className="min-w-0 border-l-2 border-primary/50 pl-4 wrap-anywhere text-strong [&_p]:whitespace-pre-wrap"><Markdown text={b.text} /></div>}
           </MessageContent>
         </Message>
       );
@@ -305,11 +309,7 @@ function Entry(props: {
         </Message>
       );
     case "steps":
-      return (
-        <Trace>
-          {b.steps.map((s) => (s.t === "thinking" ? <Thought key={s.key} text={s.text} /> : <Tool key={s.key} step={s} running={props.running} />))}
-        </Trace>
-      );
+      return <Activity steps={b.steps} running={props.running} />;
     case "turn":
       return <TurnMarker reason={b.reason} interrupted={b.interrupted} usage={b.usage} />;
     case "question":
@@ -319,6 +319,63 @@ function Entry(props: {
     case "note":
       return <Note kind={b.kind} tone={b.tone} text={b.text} detail={b.detail} />;
   }
+}
+
+// Keep the full history behind one disclosure, but never bury work that's still running.
+const Activity = memo(function Activity({ steps, running }: { steps: Step[]; running: boolean }) {
+  const [open, setOpen] = useState(false);
+  const reduce = useReducedMotion();
+  const { calls, active, files, failed, latest } = summarize(steps, running);
+  const stacked = steps.length > 2;
+  const visible = !stacked ? steps : open ? [] : [...(latest ? [latest] : []), ...active.slice(0, 2)];
+  const slide = {
+    initial: reduce ? false as const : { opacity: 0, height: 0, y: 4 },
+    animate: { opacity: 1, height: "auto", y: 0 },
+    exit: reduce ? undefined : { opacity: 0, height: 0, y: -4 },
+    transition: { duration: reduce ? 0 : 0.16, ease: EASE },
+  };
+  return (
+    <Trace>
+      <AnimatePresence initial={false}>
+        {stacked && (
+          <motion.div key="history" className="min-w-0 overflow-hidden" {...slide}>
+            <TraceCollapsible open={open} onOpenChange={setOpen}>
+              <TraceCollapsibleTrigger title="Activity, newest first">
+                <TraceLine className="flex-1 flex-wrap gap-y-0">
+                  <TraceIcon><LayersIcon /></TraceIcon>
+                  <TraceTitle className="shrink-0 font-medium tabular-nums">
+                    {calls ? `${calls} tool call${calls === 1 ? "" : "s"}` : `${steps.length} thoughts`}
+                  </TraceTitle>
+                  {files > 0 && (
+                    <span className={`text-dim ${failed || active.length ? "max-sm:sr-only" : ""}`}>
+                      · {files} {files === 1 ? "file" : "files"} changed
+                    </span>
+                  )}
+                  {failed > 0 && <TraceDescription className="text-destructive">{failed} failed</TraceDescription>}
+                  {active.length > 0 && <TraceDescription className="ml-auto text-primary-text">{active.length} running</TraceDescription>}
+                </TraceLine>
+              </TraceCollapsibleTrigger>
+              <TraceCollapsibleContent className="max-h-[min(40dvh,22rem)] overflow-y-auto overscroll-contain pl-2">
+                <History steps={steps} running={running} />
+              </TraceCollapsibleContent>
+            </TraceCollapsible>
+          </motion.div>
+        )}
+        {visible.map(s => (
+          <motion.div key={s.key} className="min-w-0 overflow-hidden" {...slide}>
+            {s.t === "thinking" ? <Thought text={s.text} /> : <Tool step={s} running={running} peek={s === latest} />}
+          </motion.div>
+        ))}
+      </AnimatePresence>
+    </Trace>
+  );
+});
+
+// Only mount rows when the stack is opened, with the most recent work in reach.
+function History({ steps, running }: { steps: Step[]; running: boolean }) {
+  return steps.toReversed().map(s => s.t === "thinking"
+    ? <Thought key={s.key} text={s.text} />
+    : <Tool key={s.key} step={s} running={running} peek={false} />);
 }
 
 function Thought({ text }: { text: string }) {
@@ -340,45 +397,62 @@ function Thought({ text }: { text: string }) {
   );
 }
 
-function Tool({ step, running }: { step: Extract<Step, { t: "tool" }>; running: boolean }) {
-  const view = describe(step.name, step.input);
+function Tool({ step, running, peek }: { step: ToolStep; running: boolean; peek: boolean }) {
   const [open, setOpen] = useState(false);
   const status = step.result?.isError ? "error" : !step.result && running ? "running" : undefined;
+  const view = describe(step.name, step.input, status === "running");
+  const input = step.input as Record<string, unknown> | undefined;
+  const before = step.name === "Edit" ? input?.old_string : step.before;
+  const after = step.name === "Edit" ? input?.new_string : input?.content;
+  const diff = useMemo(() => peek && typeof after === "string"
+    ? changes(typeof before === "string" ? before : undefined, after) : null, [peek, before, after]);
   return (
     <TraceCollapsible open={open} onOpenChange={setOpen}>
-      <TraceCollapsibleTrigger>
-        <TraceLine status={status}>
-          <TraceIcon>{status === "running" ? <Spinner /> : view.icon}</TraceIcon>
-          <TraceTitle>{view.title}</TraceTitle>
-          {status === "error" ? (
-            <TraceDescription>failed</TraceDescription>
-          ) : !step.result && !running ? (
-            <TraceDescription>cancelled</TraceDescription>
-          ) : (
-            view.meta && <TraceDescription>{view.meta}</TraceDescription>
+      <TraceCollapsibleTrigger className={diff ? "items-start" : undefined}>
+        <span className="min-w-0 flex-1">
+          <TraceLine status={status} className="w-full">
+            <TraceIcon>{status === "running" ? <Spinner /> : view.icon}</TraceIcon>
+            <TraceTitle>{view.title}</TraceTitle>
+            {status === "error" && <TraceDescription>failed</TraceDescription>}
+            {!step.result && !running && <TraceDescription>cancelled</TraceDescription>}
+            {diff && <TraceDescription className="ml-auto flex gap-1.5">
+              {diff.added > 0 && <span className="text-success">+{diff.added}</span>}
+              {diff.removed > 0 && <span className="text-destructive">−{diff.removed}</span>}
+            </TraceDescription>}
+          </TraceLine>
+          {(step.name === "Edit" || step.name === "Write") && (
+            <span aria-hidden className="change-peek" data-visible={!open && !!diff?.preview.length}>
+              <span className="overflow-hidden">
+                <span className="mt-1.5 mb-1 block overflow-hidden rounded-sm font-mono text-xs leading-5">
+                  {diff?.preview.map(({ kind, text }, i) => (
+                    <span key={i} className={`block truncate px-2 whitespace-pre ${kind === "added" ? "bg-success/10 text-success" : kind === "removed" ? "bg-destructive/10 text-destructive" : "bg-panel text-subtle"}`}>
+                      {kind === "added" ? "+ " : kind === "removed" ? "− " : "  "}{text}
+                    </span>
+                  ))}
+                </span>
+              </span>
+            </span>
           )}
-        </TraceLine>
+        </span>
       </TraceCollapsibleTrigger>
       <TraceCollapsibleContent className="text-foreground">
-        {/* rendered only opened: highlighting a long file costs */}
-        {open && <Gallery files={step.result?.attachments} />}
-        {open && <ToolDetail name={step.name} input={step.input} result={step.result} />}
+        <Gallery files={step.result?.attachments} />
+        <ToolDetail name={step.name} input={step.input} result={step.result} before={step.before} />
       </TraceCollapsibleContent>
     </TraceCollapsible>
   );
 }
 
-function TurnMarker(props: { reason: string; interrupted: boolean; usage: Usage }) {
+function TurnMarker(props: { reason: string; interrupted: boolean; usage: Totals }) {
   const failed = props.reason === "failed";
   const icon = props.interrupted || props.reason === "aborted" ? <BanIcon /> : failed ? <XIcon /> : <CheckIcon />;
   const what = props.interrupted ? "Interrupted" : props.reason === "completed" ? "Done" : props.reason === "aborted" ? "Aborted" : "Failed";
   const u = props.usage;
   return (
-    <Marker variant="separator" className={failed ? "text-destructive" : undefined}>
-      <MarkerIcon>{icon}</MarkerIcon>
-      <MarkerContent className="text-xs">
-        {what} · {tokens(u.input + u.cache_read + u.cache_write)} in
-        {u.cache_read > 0 && ` (${tokens(u.cache_read)} cached)`} · {tokens(u.output)} out
+    <Marker className={failed ? "text-destructive" : undefined}>
+      <MarkerIcon className={props.reason === "completed" ? "text-success" : undefined}>{icon}</MarkerIcon>
+      <MarkerContent className="text-xs tabular-nums">
+        {what}{u.calls > 0 && <> · <TurnUsage usage={u} /></>}
       </MarkerContent>
     </Marker>
   );
@@ -421,10 +495,6 @@ function Note(props: { kind: string; tone: Tone; text: string; detail?: string }
   );
 }
 
-export function tokens(n: number): string {
-  return n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
-}
-
 /** A row's timestamp (the client's parsed one, or ClickHouse's DateTime64 text, UTC) as local
  * time. */
 function time(ts: string | Date): string {
@@ -460,8 +530,14 @@ function SecretRequest(props: { request: Request; answer?: (request: Request, pr
       ) : !r.result || (!r.requestId && r.result.awaitRequest) ? (
         <p className="text-muted-foreground">Request not active.</p>
       ) : props.answer ? (
-        <div className="flex gap-2">
-          <Button size="sm" onClick={() => props.answer!(r, true)}>
+        <div className="flex gap-2" onKeyDown={e => {
+          if (e.key === "Escape") document.getElementById("message")?.focus();
+          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            e.preventDefault();
+            e.currentTarget.querySelectorAll("button")[e.key === "ArrowLeft" ? 0 : 1]?.focus();
+          }
+        }}>
+          <Button data-answer size="sm" onClick={() => props.answer!(r, true)}>
             <KeyRoundIcon /> Provide
           </Button>
           <Button size="sm" variant="ghost" onClick={() => props.answer!(r, false)}>

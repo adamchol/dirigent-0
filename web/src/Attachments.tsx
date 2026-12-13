@@ -97,7 +97,7 @@ export function useUploads(closed: boolean) {
       </div>}
       {busy && files.length > 0 && <progress aria-label="Uploading images" value={progress} max={1} className="h-1 w-full" />}
     </>,
-    button: <button type="button" disabled={closed || busy} aria-label="Attach images" title="Attach images" className="p-1 text-muted-foreground hover:text-strong" onClick={() => picker.current?.click()}><PaperclipIcon className="size-4" /></button>,
+    button: <button id="attachments" type="button" disabled={closed || busy} aria-label="Attach images" title="Attach images" className="rounded-full p-2 text-muted-foreground hover:bg-accent hover:text-strong" onClick={() => picker.current?.click()}><PaperclipIcon className="size-4" /></button>,
   };
 }
 
