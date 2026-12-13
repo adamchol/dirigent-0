@@ -30,9 +30,11 @@ pub fn request(base: &Request) -> Request {
 pub fn fallback(base: &Request, budget: u64) -> Request {
     let mut parts: Vec<String> = base.messages.iter().map(flatten).collect();
     let fixed = base.system.as_deref().map_or(0, str::len) + INSTRUCTION.len();
-    let size = |parts: &[String]| (fixed + parts.iter().map(String::len).sum::<usize>()) as u64;
+    let mut size = fixed + parts.iter().map(String::len).sum::<usize>();
     let mut dropped = 0;
-    while parts.len() > 1 && size(&parts[dropped..]) / CHARS_PER_TOKEN > budget {
+    // Keep at least the last message even if the fixed prompt alone exceeds a new window.
+    while dropped + 1 < parts.len() && size as u64 / CHARS_PER_TOKEN > budget {
+        size -= parts[dropped].len();
         dropped += 1;
     }
     parts.drain(..dropped);
@@ -185,6 +187,12 @@ mod tests {
         assert!(text.contains("[tool result] zzz"));
         assert!(text.contains("… [8000 more characters]"));
         assert!(text.ends_with(INSTRUCTION));
+
+        let tiny = fallback(&base(messages.clone()), 1);
+        assert!(tiny.messages[0]
+            .text()
+            .contains("[2 earlier messages left out]"));
+        assert!(tiny.messages[0].text().contains("[tool result] zzz"));
 
         let budget = (INSTRUCTION.len() as u64 + 2500) / CHARS_PER_TOKEN;
         let text = fallback(&base(messages), budget).messages[0].text();

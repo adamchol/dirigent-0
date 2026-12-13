@@ -268,7 +268,11 @@ fn search(root: &Path, pattern: &str, mode: Mode, opts: &Options) -> Result<Tool
         }
     };
     let mut out = body;
-    if truncated {
+    let oversized = out.len() > 16 * 1024;
+    if oversized {
+        out.truncate(super::floor_char_boundary(&out, 16 * 1024));
+        out.push_str("\n[Output truncated at 16 KiB. Narrow the search with path, glob or a more specific pattern.]");
+    } else if truncated {
         out.push_str(&format!(
             "\n[Output truncated to {} entries. Narrow the search with path, glob or a more specific pattern.]",
             opts.head_limit
@@ -278,8 +282,9 @@ fn search(root: &Path, pattern: &str, mode: Mode, opts: &Options) -> Result<Tool
         Mode::Content => total_lines,
         _ => files.len(),
     };
-    Ok(ToolOutput::ok(out)
-        .with_meta(json!({ "files": files.len(), "entries": count, "truncated": truncated })))
+    Ok(ToolOutput::ok(out).with_meta(
+        json!({ "files": files.len(), "entries": count, "truncated": truncated || oversized }),
+    ))
 }
 
 struct FileResult {
@@ -369,6 +374,16 @@ mod tests {
 
     async fn grep(ctx: &ToolCtx, input: Value) -> ToolOutput {
         Grep.call(input, ctx, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn output_is_bounded_even_for_long_unicode_matches() {
+        let (_d, ctx) = setup();
+        write(&ctx, "many.txt", &("α".repeat(500) + "\n").repeat(100));
+        let out = grep(&ctx, json!({"pattern":"α", "output_mode":"content"})).await;
+        assert_eq!(out.meta["truncated"], true);
+        assert!(out.content.contains("16 KiB"));
+        assert!(out.content.len() < 17 * 1024);
     }
 
     #[tokio::test]

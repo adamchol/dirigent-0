@@ -518,16 +518,19 @@ fn build_system_prompt(workdir: &Path, environment: &str) -> String {
         .trim_end()
         .to_string();
     let mut ctx = String::new();
+    let mut previous = String::new();
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = workdir.join(name);
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if !text.trim().is_empty() {
-                ctx.push_str(&format!(
-                    "\n<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-                    path.display(),
-                    text.trim_end()
-                ));
+            if text.trim_end().is_empty() || text.trim_end() == previous.trim_end() {
+                continue;
             }
+            ctx.push_str(&format!(
+                "\n<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+                path.display(),
+                text.trim_end()
+            ));
+            previous = text;
         }
     }
     if !ctx.is_empty() {
@@ -542,6 +545,19 @@ fn build_system_prompt(workdir: &Path, environment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_project_instructions_are_included_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "project rule\n").unwrap();
+        let other = dir.path().join("CLAUDE.md");
+        std::fs::write(&other, "project rule").unwrap();
+        let prompt = build_system_prompt(dir.path(), ENVIRONMENT);
+        assert_eq!(prompt.matches("project rule").count(), 1);
+        std::fs::write(other, "different rule").unwrap();
+        let prompt = build_system_prompt(dir.path(), ENVIRONMENT);
+        assert!(prompt.contains("project rule") && prompt.contains("different rule"));
+    }
 
     #[test]
     fn the_system_prompt_says_where_the_player_runs() {

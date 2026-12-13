@@ -19,6 +19,10 @@ use std::{
 use tokio::{io::AsyncReadExt, sync::watch};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) fn omitted_images(count: usize) -> usize {
+    count.saturating_sub(12).div_ceil(4) * 4
+}
+
 type Visual = (&'static str, Arc<str>);
 pub struct Client {
     url: String,
@@ -206,7 +210,7 @@ impl Client {
             .flat_map(|m| &m.content)
             .filter(|b| matches!(b, ContentBlock::Image { .. }))
             .count();
-        let mut skip = count.saturating_sub(12).div_ceil(4) * 4;
+        let mut skip = omitted_images(count);
         for block in req.messages.iter_mut().flat_map(|m| &mut m.content) {
             if let ContentBlock::Image { file, data } = block {
                 if skip > 0 {

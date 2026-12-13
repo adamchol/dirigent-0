@@ -3,7 +3,7 @@
 //! (`push`) or on resume (`from_events`). A `Compacted` event replaces what came before the
 //! event it keeps from with its summary.
 
-use std::collections::BTreeSet;
+use std::collections::VecDeque;
 
 use crate::provider::{ContentBlock, Message, Role, Usage};
 use dirigent_protocol::{Event, TurnEndReason};
@@ -22,8 +22,17 @@ pub const CHARS_PER_TOKEN: u64 = 4;
 /// The files a dropped part of the conversation touched, by absolute path.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Files {
-    pub read: BTreeSet<String>,
-    pub modified: BTreeSet<String>,
+    read: VecDeque<String>,
+    modified: VecDeque<String>,
+}
+
+// A rolling index, not an ever-growing transcript of paths from earlier compactions.
+fn remember(paths: &mut VecDeque<String>, path: &str) {
+    paths.retain(|p| p != path);
+    paths.push_back(path.to_owned());
+    while paths.len() > 24 || paths.iter().map(String::len).sum::<usize>() > 2048 {
+        paths.pop_front();
+    }
 }
 
 impl Files {
@@ -38,9 +47,9 @@ impl Files {
                         continue;
                     };
                     match name.as_str() {
-                        "Read" => self.read.insert(path.to_string()),
-                        "Write" | "Edit" => self.modified.insert(path.to_string()),
-                        _ => false,
+                        "Read" => remember(&mut self.read, path),
+                        "Write" | "Edit" => remember(&mut self.modified, path),
+                        _ => (),
                     };
                 }
             }
@@ -172,13 +181,20 @@ impl Entry {
         }
     }
 
-    /// The size of what the model sees of it.
+    fn images(&self) -> usize {
+        match self {
+            Entry::User { images, .. } | Entry::ToolResult { images, .. } => images.len(),
+            _ => 0,
+        }
+    }
+
     fn chars(&self) -> u64 {
+        self.text_chars() + image_chars(self.images())
+    }
+
+    fn text_chars(&self) -> u64 {
         let n = match self {
-            Entry::User { text, images } => {
-                text.len() + images.len() * 3200 * CHARS_PER_TOKEN as usize
-            }
-            Entry::Note { text } => text.len(),
+            Entry::User { text, .. } | Entry::Note { text } => text.len(),
             Entry::Assistant { content, .. } => content
                 .iter()
                 .map(|b| match b {
@@ -190,9 +206,7 @@ impl Entry {
                     ContentBlock::Image { .. } => 0,
                 })
                 .sum(),
-            Entry::ToolResult {
-                content, images, ..
-            } => content.len() + images.len() * 3200 * CHARS_PER_TOKEN as usize,
+            Entry::ToolResult { content, .. } => content.len(),
             Entry::TurnEnded { aborted } => {
                 if *aborted {
                     ABORT_MARKER.len()
@@ -210,7 +224,7 @@ impl Entry {
 pub struct History {
     /// With the ids of the events they came from.
     entries: Vec<(String, Entry)>,
-    /// Entries from here on came after the last compaction, so their usage measures the
+    /// Entries from here on came after the last compaction or import, so their usage measures the
     /// context as it is now.
     measured_from: usize,
     /// Where the last player ran (`None` within: the cluster's VM), once one attached.
@@ -247,6 +261,10 @@ impl History {
             self.compact(id, summary, first_kept);
         } else if let Some(entry) = Entry::from_event(ev) {
             self.entries.push((id.to_string(), entry));
+            // The source agent measured a different prompt and tool set.
+            if matches!(ev, Event::Imported { .. }) {
+                self.measured_from = self.entries.len();
+            }
         }
     }
 
@@ -444,8 +462,20 @@ fn total(u: &Usage) -> u64 {
     u.input + u.cache_read + u.cache_write + u.output
 }
 
+fn image_chars(count: usize) -> u64 {
+    // Older images are sent as short references, not visual input.
+    let omitted = crate::tools::attachments::omitted_images(count);
+    ((count - omitted) * 3200 + omitted * 64) as u64 * CHARS_PER_TOKEN
+}
+
 fn chars(entries: &[(String, Entry)]) -> u64 {
-    entries.iter().map(|(_, e)| e.chars()).sum()
+    let mut images = 0;
+    let mut text = 0;
+    for (_, e) in entries {
+        images += e.images();
+        text += e.text_chars();
+    }
+    text + image_chars(images)
 }
 
 fn render_summary(text: &str, files: &Files) -> String {
@@ -455,7 +485,8 @@ fn render_summary(text: &str, files: &Files) -> String {
     );
     let read: Vec<&str> = files
         .read
-        .difference(&files.modified)
+        .iter()
+        .filter(|path| !files.modified.contains(path))
         .map(String::as_str)
         .collect();
     if !read.is_empty() {
@@ -1043,6 +1074,20 @@ mod tests {
     }
 
     #[test]
+    fn the_file_index_keeps_recent_paths_within_a_fixed_budget() {
+        let mut files = Files::default();
+        for n in 0..500 {
+            remember(&mut files.read, &format!("/{n}/{}", "x".repeat(128)));
+            remember(&mut files.modified, &format!("/{n}"));
+        }
+        let text = render_summary("summary", &files);
+        assert!(text.contains("/499/"));
+        assert!(!text.contains("/0/"));
+        assert_eq!(files.modified.len(), 24);
+        assert!(text.len() < 4500);
+    }
+
+    #[test]
     fn tokens_are_the_last_usage_plus_what_came_since_and_stale_usage_is_ignored() {
         let mut h = history(&[user("a")]);
         assert_eq!(h.tokens(100), 100); // 1 char rounds down
@@ -1064,6 +1109,30 @@ mod tests {
         let expected = 100 + (chars(&h.entries) / CHARS_PER_TOKEN);
         assert_eq!(h.tokens(100), expected);
         assert!(expected < 1510);
+        h.push("e4", &reply);
+        h.push(
+            "e5",
+            &Event::Imported {
+                from: "claude-code".into(),
+                session: "x".into(),
+                cwd: "/old".into(),
+                first: String::new(),
+                last: String::new(),
+            },
+        );
+        assert_eq!(h.tokens(100), 100 + chars(&h.entries) / CHARS_PER_TOKEN);
+    }
+
+    #[test]
+    fn estimated_context_only_counts_recent_images_at_visual_size() {
+        let file = dirigent_protocol::attachment::describe("screen.png".into(), b"image");
+        let msg = Event::UserMessage {
+            text: String::new(),
+            attachments: vec![file],
+            via: None,
+        };
+        let h = history(&vec![msg; 13]);
+        assert_eq!(h.tokens(0), 9 * 3200 + 4 * 64);
     }
 
     #[test]
