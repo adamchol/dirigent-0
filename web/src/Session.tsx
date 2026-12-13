@@ -1,21 +1,26 @@
 // A session's log, live through chlive as the client's user, as a conversation; and what that
 // user writes into it: messages, and interrupting the running turn. Its owner also says who else
-// may read it (`Viewers`, in the top bar). What the status bar shows of it goes up by `report`.
+// may read it (`Viewers`, in the top bar).
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AttachmentSession, useUploads } from "./Attachments.tsx";
 import type { Attachment } from "./events.ts";
+import { priorMeter, PRIOR_USAGE_QUERY } from "./usage.ts";
+import { UsagePanel } from "./UsagePanel.tsx";
 import type { LiveClient } from "@chlive/client";
 import { useLiveQuery } from "@chlive/client/react";
 import { AnimatePresence, motion } from "motion/react";
-import { EyeIcon, LockIcon, MessageSquareDashedIcon, SquareIcon, UnlinkIcon, UsersIcon, XIcon } from "lucide-react";
+import { DraftEditor, useDraft } from "./Draft.tsx";
+import { ModelForm } from "./ModelPicker.tsx";
+import { MachineForm } from "./MachineDialog.tsx";
+import { ArrowUpIcon, BoxIcon, ChevronDownIcon, CpuIcon, EyeIcon, LockIcon, MessageSquareDashedIcon, SquareIcon, UnlinkIcon, UsersIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput, InputGroupTextarea } from "@/components/ui/input-group";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import {
   MessageScroller,
   MessageScrollerButton,
@@ -34,7 +39,6 @@ import {
   ATTACHED_QUERY,
   attachedBefore,
   callStart,
-  contextSize,
   DELTAS_QUERY,
   EARLIER_QUERY,
   LOG_QUERY,
@@ -48,26 +52,18 @@ import {
   timeline,
   type DeltaRow,
   type EventRow,
-  type Phase,
   type Shown,
 } from "./events.ts";
 import { linked } from "./Link.tsx";
 import { useTitles } from "./Rename.tsx";
 import { ProvideDialog, type Request } from "./Secrets.tsx";
-import { Startup, Timeline } from "./Timeline.tsx";
+import { Progress, Timeline } from "./Timeline.tsx";
 
-/** What the status bar shows of the session open. */
+/** Live diagnostics for the About dialog. */
 export interface LiveStatus {
   /** chlive's for its log: `live`, `loading`, `error`, … */
   log: string;
   error?: string;
-  /** A turn is running. */
-  running: boolean;
-  needsInput: boolean;
-  /** What it waits on before its turn, while it starts. */
-  startup?: Phase;
-  /** The model's context at its last call, in tokens. */
-  context: number;
   /** Its player's version and where it runs, as it said attaching. */
   version?: string;
   environment?: string;
@@ -90,6 +86,7 @@ export function Session(props: {
   /** The user, and the ChatGPT plan they linked; and how they link it again. */
   me: api.Me | null;
   connect: () => void;
+  changed: () => void;
   /** How much of the log the chat shows (the user's setting). */
   shown: Shown;
 }) {
@@ -119,23 +116,31 @@ export function Session(props: {
   const log = { ...latest, status: from === null ? "loading" : latest.status };
   const rows = useMemo(() => (earlierRows.length ? [...earlierRows, ...latest.rows] : latest.rows), [earlierRows, latest.rows]);
 
-  const { items, openTurn } = useMemo(() => timeline(rows, props.shown), [rows, props.shown]);
-  const context = useMemo(() => contextSize(rows), [rows]);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const attaches = useLiveQuery<Row>(ATTACHED_QUERY, { params });
+  const boundary = top > 0 || loadingEarlier ? Number(rows[0]?.offset ?? top) : 0;
+  const prior = useLiveQuery<Row>(PRIOR_USAGE_QUERY, {
+    params: { ...params, to: boundary }, enabled: usageOpen && boundary > 0,
+  });
+  const complete = !boundary || (usageOpen && prior.status === "live");
+  const prefix = useMemo(() => boundary ? priorMeter(complete ? prior.rows : attaches.rows.filter(r => Number(r.offset) < boundary)) : undefined,
+    [boundary, complete, prior.rows, attaches.rows]);
+  const { items, openTurn, compactingSince, meter } = useMemo(() => timeline(rows, props.shown, prefix), [rows, props.shown, prefix]);
   // the user's own messages, shown before chlive has them
   const sending = useMemo(() => new Set([...(log.pending ?? [])].map((r) => r.id)), [log.pending]);
   // the reply being written: the running model call's deltas, while a turn is open
   const after = useMemo(() => callStart(rows), [rows]);
+  const streaming = openTurn !== undefined && compactingSince === undefined;
   const deltas = useLiveQuery<DeltaRow & Record<string, unknown>>(DELTAS_QUERY, {
     params: { session: props.id, after },
-    enabled: openTurn !== undefined,
+    enabled: streaming,
   });
-  const writing = useMemo(() => (openTurn !== undefined ? streamed(deltas.rows) : []), [deltas.rows, openTurn]);
+  const writing = useMemo(() => (streaming ? streamed(deltas.rows) : []), [deltas.rows, streaming]);
 
   // what it waits on before its turn: its machine, its workspace, the turn's start; its player
   // may have attached before the turns shown
   const git = props.info?.spec.source?.git;
   const holder = props.info?.player ? props.info.epoch : null;
-  const attaches = useLiveQuery<Row>(ATTACHED_QUERY, { params });
   const before = useMemo(() => attachedBefore(attaches.rows, holder, top), [attaches.rows, holder, top]);
   const waiting = useMemo(
     () => (attaches.status === "loading" ? null : startup(rows, holder, git ? api.repo(git.url) : undefined, before)),
@@ -155,11 +160,9 @@ export function Session(props: {
   const running = openTurn !== undefined;
   const inputs = useLiveQuery<InputRow & Record<string, unknown>>(INPUT_QUERY);
   const oldest = useMemo(() => pendingInputs(inputs.rows).get(props.id), [inputs.rows, props.id]);
-  const needsInput = oldest !== undefined;
-  const phase = waiting?.phase;
   useEffect(() => {
-    report({ log: log.status, error: log.error?.message, running, needsInput, context, startup: phase, version, environment });
-  }, [report, log.status, log.error?.message, running, needsInput, context, phase, version, environment]);
+    report({ log: log.status, error: log.error?.message, version, environment });
+  }, [report, log.status, log.error?.message, version, environment]);
 
   // what's there when the log first comes in isn't animated in
   const first = useRef<Set<string> | null>(null);
@@ -220,7 +223,7 @@ export function Session(props: {
       <AnimatePresence initial={false}>
         {props.info && !owner && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }}>
-            <div className="mx-auto w-full max-w-185 px-6 pt-5">
+            <div className="mx-auto w-full max-w-[1020px] md:pl-32 px-6 pt-5">
               <Alert className="border-0 bg-panel">
                 <EyeIcon />
                 <AlertTitle>Viewing {props.info.owner}'s session</AlertTitle>
@@ -238,7 +241,7 @@ export function Session(props: {
         )}
       </AnimatePresence>
       {owner && props.info && api.provider(props.info) === "chatgpt" && props.me && !linked(props.me) && (
-        <div className="mx-auto w-full max-w-185 px-6 pt-5">
+        <div className="mx-auto w-full max-w-[1020px] md:pl-32 px-6 pt-5">
           <Alert variant="destructive" className="border-0 bg-panel">
             <UnlinkIcon />
             <AlertTitle>{props.me.chatgpt ? "The ChatGPT link is broken" : "No ChatGPT plan is linked"}</AlertTitle>
@@ -255,7 +258,7 @@ export function Session(props: {
       )}
 
       {!props.info && props.listed && (
-        <div className="mx-auto w-full max-w-185 px-6 pt-5">
+        <div className="mx-auto w-full max-w-[1020px] md:pl-32 px-6 pt-5">
           <Alert variant="destructive" className="border-0 bg-panel">
             <LockIcon />
             <AlertTitle>No access</AlertTitle>
@@ -268,7 +271,7 @@ export function Session(props: {
       <MessageScrollerProvider key={props.id}>
         <MessageScroller className="flex-1">
           <MessageScrollerViewport>
-            <MessageScrollerContent className="mx-auto w-full max-w-185 gap-5 px-6 py-6">
+            <MessageScrollerContent className="mx-auto w-full max-w-[1020px] md:pl-32 gap-5 px-6 py-6">
               {log.status === "loading" ? (
                 <Loading />
               ) : log.status === "error" ? (
@@ -299,6 +302,7 @@ export function Session(props: {
                   <Timeline
                     items={items}
                     running={running}
+                    compactingSince={compactingSince}
                     sending={sending}
                     me={props.who.user}
                     first={first.current ?? new Set()}
@@ -308,19 +312,26 @@ export function Session(props: {
                   />
                 </>
               )}
-              {log.status !== "loading" && log.status !== "error" && waiting && <Startup label={waiting.label} since={since} />}
+              {log.status !== "loading" && log.status !== "error" && waiting && <Progress label={waiting.label} since={since} />}
             </MessageScrollerContent>
           </MessageScrollerViewport>
-          <MessageScrollerButton />
+          <MessageScrollerButton aria-label="Scroll to end" />
         </MessageScroller>
       </MessageScrollerProvider>
 
       {oldest !== undefined && oldest < top && (
-        <Button size="sm" variant="ghost" onClick={more} disabled={loadingEarlier}>Load earlier input requests</Button>
+        <Button id="earlier-requests" size="sm" variant="ghost" onClick={more} disabled={loadingEarlier}>Load earlier input requests</Button>
       )}
       <Composer
+        who={props.who}
+        info={props.info}
+        me={props.me}
+        connect={props.connect}
+        changed={props.changed}
         closed={!owner ? "Only the session's owner writes to it" : props.info?.archived ? "Archived: unarchive it to write to it" : null}
         running={running}
+        usage={<UsagePanel meter={meter} running={running} open={usageOpen} onOpenChange={setUsageOpen}
+          pending={complete ? undefined : prior.status === "error" ? "Earlier usage unavailable" : "Loading earlier calls…"} />}
         send={send}
         interrupt={() => openTurn && write("user_interrupt", { turn: openTurn })}
       />
@@ -354,51 +365,65 @@ function Loading() {
 }
 
 /** The message box; `closed`, why it takes none. */
-function Composer(props: { closed: string | null; running: boolean; send: (text: string, attachments: Attachment[]) => Promise<boolean>; interrupt: () => void }) {
-  const [draft, setDraft] = useState("");
+function Composer(props: {
+  who: api.Who; info?: SessionInfo; closed: string | null; running: boolean;
+  usage: React.ReactNode;
+  me: api.Me | null; connect: () => void; changed: () => void;
+  send: (text: string, attachments: Attachment[]) => Promise<boolean>; interrupt: () => void;
+}) {
+  const [picker, setPicker] = useState<"model" | "machine" | null>(null);
+  const draft = useDraft(props.who, props.closed ? undefined : props.info?.id);
   const uploads = useUploads(props.closed !== null);
-  const disabled = props.closed !== null || uploads.busy || (!draft.trim() && !uploads.attached);
-  const box = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => {
-    if (!props.closed) box.current?.focus();
-  }, [props.closed]);
+  const disabled = props.closed !== null || uploads.busy || (!draft.text.trim() && !uploads.attached);
+  if (!props.info) return null;
+  if (props.closed) return <div className="flex items-center justify-center gap-2 p-4 text-muted-foreground">{props.closed}{props.usage}</div>;
+  const { spec, environment } = props.info;
+  const machine = environment ?? (spec.resources ? `${spec.resources.cpu} vCPU` : "Machine");
+  const popup = "w-[min(22rem,calc(100vw-1.5rem))] max-h-(--available-height) overflow-y-auto overscroll-contain rounded-xl p-4 shadow-xl";
 
-  async function submit(e?: React.FormEvent) {
-    e?.preventDefault();
+  async function submit(e: React.SyntheticEvent) {
+    e.preventDefault();
     if (disabled) return;
-    if (await uploads.send(refs => props.send(draft.trim(), refs))) setDraft("");
+    if (await uploads.send(refs => props.send(draft.text.trim(), refs))) draft.change("");
   }
 
   return (
-    <form {...uploads.handlers} onSubmit={submit} className="mx-auto w-full max-w-185 shrink-0 px-6 pb-4">
-      {uploads.previews}
-      <InputGroup className="h-auto items-end rounded-lg border-border bg-panel shadow-none dark:bg-panel">
-        <label htmlFor="message" className="sr-only">
-          Message
-        </label>
-        <InputGroupTextarea
-          id="message"
-          ref={box}
-          value={draft}
-          disabled={props.closed !== null}
-          readOnly={uploads.busy}
-          rows={2}
-          className="max-h-48 min-h-14 py-2.5 text-[14px] text-strong field-sizing-content"
-          placeholder={
-            props.closed ?? (props.running ? "Steer the running turn…" : "Message the session")
-          }
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
-          }}
-        />
-        <InputGroupAddon align="inline-end" className="gap-1.5 self-end pb-2">
+    <div {...uploads.handlers} className="mx-auto w-full max-w-[1020px] shrink-0 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-6 md:pb-5 md:pl-32">
+      <div className="rounded-2xl border bg-card p-2 shadow-sm transition-colors focus-within:border-muted-foreground/50 md:p-2.5">
+        {uploads.previews}
+        <div className="px-1.5 pt-1"><DraftEditor text={draft.text} change={draft.change} running={props.running} busy={uploads.busy} submit={submit} /></div>
+        {draft.warning && <p role="status" className="px-2 py-1 text-xs text-destructive">{draft.warning}</p>}
+        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+          <Popover open={picker === "model"} onOpenChange={open => setPicker(open ? "model" : null)}>
+            <PopoverTrigger id="model" aria-label="Change model" title={api.settingsLine(api.settingsOf(props.info))}
+              className="flex min-w-0 items-center gap-1.5 rounded-md px-2 py-2 hover:bg-accent hover:text-strong aria-expanded:bg-accent">
+              <BoxIcon className="size-3.5 shrink-0" />
+              <span className="truncate">{spec.model}{spec.effort && <span className="hidden sm:inline"> · {spec.effort}</span>}</span>
+              <ChevronDownIcon className="size-3 shrink-0" />
+            </PopoverTrigger>
+            <PopoverContent side="top" align="start" sideOffset={8} className={popup}>
+              <ModelForm info={props.info} who={props.who} me={props.me} connect={props.connect} changed={props.changed} close={() => setPicker(null)} />
+            </PopoverContent>
+          </Popover>
+          <Popover open={picker === "machine"} onOpenChange={open => setPicker(open ? "machine" : null)}>
+            <PopoverTrigger id="machine" aria-label="Change machine" title={machine} disabled={!!environment}
+              className="flex max-w-36 shrink-0 items-center gap-1.5 rounded-md px-2 py-2 enabled:hover:bg-accent enabled:hover:text-strong aria-expanded:bg-accent">
+              <CpuIcon className="size-3.5 shrink-0" />
+              <span className="hidden truncate sm:inline">{machine}</span>
+              {!environment && <ChevronDownIcon className="size-3" />}
+            </PopoverTrigger>
+            <PopoverContent side="top" align="start" sideOffset={8} className={popup}>
+              <MachineForm info={props.info} who={props.who} changed={props.changed} close={() => setPicker(null)} />
+            </PopoverContent>
+          </Popover>
+          <span className="flex-1" />
+          {props.usage}
           <AnimatePresence initial={false}>
             {props.running && !props.closed && (
               <motion.div key="interrupt" initial={{ opacity: 0, scale: 0.85 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.85 }}>
                 <Tooltip>
                   <TooltipTrigger
-                    render={<InputGroupButton variant="secondary" size="sm" className="h-7 px-2.5" onClick={props.interrupt} />}
+                    render={<InputGroupButton id="interrupt" type="button" variant="secondary" size="sm" className="h-7 px-2.5" onClick={props.interrupt} />}
                   >
                     <SquareIcon className="size-3 fill-current" /> Stop
                   </TooltipTrigger>
@@ -408,14 +433,10 @@ function Composer(props: { closed: string | null; running: boolean; send: (text:
             )}
           </AnimatePresence>
           {uploads.button}
-          <motion.div whileTap={{ scale: 0.94 }}>
-            <InputGroupButton type="submit" variant="default" size="sm" className="h-7 px-3 font-medium" disabled={disabled}>
-              Send ⏎
-            </InputGroupButton>
-          </motion.div>
-        </InputGroupAddon>
-      </InputGroup>
-    </form>
+          <Button type="button" onClick={submit} aria-label="Send" title="Send (Enter)" size="icon-sm" className="size-8 rounded-full" disabled={disabled}><ArrowUpIcon /></Button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -440,7 +461,7 @@ export function Viewers(props: { info: SessionInfo; who: api.Who; changed: () =>
   const n = props.info.viewers.length;
   return (
     <Popover>
-      <PopoverTrigger render={<Button variant="ghost" size="sm" className="h-7 gap-1.5 px-2 text-muted-foreground" />}>
+      <PopoverTrigger render={<Button id="viewers" variant="ghost" size="sm" className="h-7 gap-1.5 px-2 text-muted-foreground" />}>
         <UsersIcon />
         {n > 0 && <span className="tabular-nums">{n}</span>}
         <span className="sr-only">Viewers</span>

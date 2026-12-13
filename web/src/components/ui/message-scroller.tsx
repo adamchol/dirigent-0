@@ -70,12 +70,27 @@ function MessageScrollerViewport({ className, onScroll, ...props }: React.Compon
     const view = viewport.current
     const inner = content.current
     if (!view || !inner) return
+    // Opening a trace shouldn't scroll its own disclosure out of reach.
+    let disclosure: Element | null = null
+    const expanding = (e: MouseEvent) => {
+      disclosure = e.target instanceof Element
+        ? e.target.closest('[data-slot="trace-collapsible-trigger"][aria-expanded="false"]')
+        : null
+    }
     const follow = () => {
+      const gap = view.scrollHeight - view.clientHeight - view.scrollTop
+      if (following.current && disclosure?.isConnected &&
+          disclosure.getBoundingClientRect().top - view.getBoundingClientRect().top < gap + 8) {
+        following.current = false
+      }
       if (following.current) toBottom(view)
       else if (held.current) {
         const { el, top } = held.current
         const moved = el.getBoundingClientRect().top - view.getBoundingClientRect().top - top
         if (moved) view.scrollTop += moved
+      } else {
+        if (!disclosure && gap <= AT_BOTTOM) following.current = true
+        setAway(gap > AT_BOTTOM)
       }
     }
     follow()
@@ -84,15 +99,18 @@ function MessageScrollerViewport({ className, onScroll, ...props }: React.Compon
     observer.observe(view)
     // scrolled by you, it's yours again
     const release = () => {
+      disclosure = null
       held.current = null
     }
     const events = ["wheel", "touchmove", "keydown", "pointerdown"] as const
+    view.addEventListener("click", expanding, true)
     for (const e of events) view.addEventListener(e, release, { passive: true })
     return () => {
       observer.disconnect()
+      view.removeEventListener("click", expanding, true)
       for (const e of events) view.removeEventListener(e, release)
     }
-  }, [viewport, content, following, held])
+  }, [viewport, content, following, held, setAway])
 
   return (
     <div

@@ -9,12 +9,13 @@ import { Code } from "./Code.tsx";
 
 const components: Components = {
   pre: ({ children }) => <>{children}</>,
+  img: ({ alt }) => <span>{alt || "Image"}</span>,
   code({ className, children }) {
     const text = String(children ?? "");
     const fence = /language-(\S+)/.exec(className ?? "");
     // fenced (it has a language, or spans lines): a block; else inline
     if (fence || text.includes("\n")) return <Code code={text} language={fence?.[1] ?? "text"} title={fence?.[1]} />;
-    return <code className="rounded-[3px] bg-secondary px-1.5 py-px font-mono text-[0.88em] text-primary-text">{children}</code>;
+    return <code className="rounded-sm bg-secondary px-1.5 py-px font-mono text-[0.88em] text-primary-text">{children}</code>;
   },
   a: ({ children, href }) => (
     <a href={href} target="_blank" rel="noreferrer" className="font-medium underline underline-offset-3 hover:text-foreground/80">

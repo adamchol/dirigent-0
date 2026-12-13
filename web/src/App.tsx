@@ -1,6 +1,6 @@
 // The page: a top bar with the session picked (its id in the URL's hash) and its controls, the
-// sessions control has (the sidebar), the session picked, whose log is read live through chlive,
-// and a status bar. Who looks depends on control's auth: in `declared`
+// sessions control has (the sidebar), and the session picked, whose log is read live through chlive.
+// Who looks depends on control's auth: in `declared`
 // (dev), the user chosen in the account menu; in `oidc`, whoever signed in with Google.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -41,21 +41,20 @@ import { RenameDialog, useTitles } from "./Rename.tsx";
 import { SyncDialog } from "./Sync.tsx";
 import { AnthropicKeyDialog } from "./Keys.tsx";
 import { connectGithub, GithubDialog, useGithubReturn } from "./GitHub.tsx";
-import { MachineDialog } from "./MachineDialog.tsx";
-import { ModelDialog } from "./ModelPicker.tsx";
 import { SecretsDialog } from "./Secrets.tsx";
-import * as machine from "./machine.ts";
 import { AboutDialog } from "./About.tsx";
 import { SettingsDialog, useSettings } from "./Settings.tsx";
 import { DeleteDialog, NewSession, SessionMenu, SessionsSidebar, useSessions } from "./Sessions.tsx";
-import { tokens } from "./Timeline.tsx";
+import { PanelLeftIcon, SearchIcon } from "lucide-react";
+import { SessionFinder } from "./SessionFinder.tsx";
+import { Shortcuts } from "./Shortcuts.tsx";
 
 export function App() {
   return (
     <ThemeProvider>
       <TooltipProvider>
         <Root />
-        <Toaster position="bottom-right" />
+        <Toaster position="top-right" />
       </TooltipProvider>
     </ThemeProvider>
   );
@@ -190,6 +189,23 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
   const [selected, select] = useHash();
   const [creating, setCreating] = useState(false);
   const [browsing, setBrowsing] = useState(false);
+  const [finding, setFinding] = useState(false);
+  const [pinned, setPinned] = useState(() => remembered("dirigent.layout", "pinned") !== "hover");
+  const [peeking, setPeeking] = useState(false);
+  const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
+  const [shortcuts, setShortcuts] = useState(false);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  function peek(open: boolean) {
+    clearTimeout(hoverTimer.current);
+    if (open) setPeeking(true);
+    else hoverTimer.current = window.setTimeout(() => setPeeking(false), 180);
+  }
+  function toggleSidebar() {
+    if (!matchMedia("(min-width: 768px)").matches) return setBrowsing(!browsing);
+    setPeeking(false);
+    setPinned(!pinned);
+    remember("dirigent.layout", pinned ? "hover" : "pinned");
+  }
   const [linking, setLinking] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -197,8 +213,6 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
   const [keying, setKeying] = useState(false);
   // the user's secrets for all sessions (`""`), or a session's (its id)
   const [secretsOf, setSecretsOf] = useState<string | null>(null);
-  const [switchingModel, setSwitchingModel] = useState<string | null>(null);
-  const [machineOf, setMachineOf] = useState<string | null>(null);
   // the name the secrets dialog starts with (GITHUB_TOKEN, asked for a private repository)
   const [secretName, setSecretName] = useState<string | undefined>();
   const [githubOpen, setGithubOpen] = useState(false);
@@ -222,7 +236,25 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
     if (!linking) refreshMe();
   }, [linking, refreshMe]);
   const info = sessions.list.find((s) => s.id === selected);
-  // the status bar shows the session open; another one reports its own
+  // iOS pans the visual viewport over the page instead of resizing it for the keyboard.
+  const frame = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const el = frame.current;
+    if (!viewport || !el) return;
+    const fit = () => {
+      if (viewport.scale !== 1) return;
+      el.style.setProperty("--viewport-height", `${viewport.height}px`);
+      el.style.top = `${viewport.offsetTop}px`;
+    };
+    fit();
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+    return () => {
+      viewport.removeEventListener("resize", fit);
+      viewport.removeEventListener("scroll", fit);
+    };
+  }, [client]);
   useEffect(() => setStatus(null), [selected]);
   const report = useCallback((s: LiveStatus) => setStatus(s), []);
   // the sidebar reads chlive too (when each session was last active)
@@ -234,10 +266,15 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
       selected={selected}
       select={(id) => {
         select(id);
+        setPeeking(false);
         setBrowsing(false);
       }}
       who={props.who}
-      create={() => setCreating(true)}
+      create={() => {
+        setPeeking(false);
+        setBrowsing(false);
+        setCreating(true);
+      }}
       rename={setRenaming}
       remove={setDeleting}
       openLocally={setSyncing}
@@ -261,8 +298,13 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
 
   return (
     <LiveClientProvider client={client}>
-      <div className="flex h-svh flex-col bg-background">
-        <header className="flex h-9.5 shrink-0 items-stretch bg-panel">
+      <div ref={frame} className="fixed inset-x-0 top-0 flex h-[var(--viewport-height,100dvh)] flex-col overflow-hidden bg-background md:bg-panel">
+        <header className="flex h-12 shrink-0 items-center md:px-2">
+          <button type="button" title={`${pinned ? "Unpin sidebar" : "Pin sidebar"} (${modifier}B)`} aria-pressed={pinned} aria-expanded={pinned || peeking}
+            className="hidden h-full w-10 shrink-0 items-center justify-center text-subtle hover:text-strong md:flex"
+            onMouseEnter={() => !pinned && peek(true)} onMouseLeave={() => peek(false)} onClick={toggleSidebar}>
+            <PanelLeftIcon className={cn("size-4", pinned && "text-primary")} />
+          </button>
           <button
             type="button"
             className="flex w-10 items-center justify-center text-muted-foreground hover:text-foreground md:hidden"
@@ -271,11 +313,13 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
             <MenuIcon className="size-4" />
             <span className="sr-only">Sessions</span>
           </button>
-          <a href="#" className="hidden w-58 shrink-0 items-center px-3.5 font-medium text-strong md:flex">
-            dirigent
-          </a>
+          <a href="#" aria-label="dirigent" className="hidden size-4 shrink-0 items-center justify-center rounded border border-primary/50 bg-primary/10 md:flex"><span className="size-1.5 rounded-full bg-primary" /></a>
           <SessionTitle info={info} selected={selected} />
           <div className="ml-auto flex shrink-0 items-center gap-1 px-2">
+            <button type="button" title="Keyboard shortcuts" aria-label="Keyboard shortcuts" onClick={() => setShortcuts(true)} className="hidden rounded-md px-2 py-1 text-xs text-dim hover:bg-accent hover:text-strong sm:block">{modifier}/</button>
+            <button type="button" aria-label="Find a session" onClick={() => setFinding(true)} className="flex items-center gap-2 rounded-md p-2 text-subtle hover:bg-accent md:border md:bg-secondary md:px-2.5 md:py-1.5">
+              <SearchIcon className="size-4 md:hidden" /><span className="hidden md:inline">Sessions</span><kbd className="hidden text-[11px] text-dim md:inline">{modifier}K</kbd>
+            </button>
             {info?.role === "owner" && <Viewers info={info} who={props.who} changed={sessions.refresh} />}
             {selected && (
               <SessionMenu
@@ -287,15 +331,20 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
                 remove={() => setDeleting(selected)}
                 openLocally={() => setSyncing(selected)}
                 secrets={() => setSecretsOf(selected)}
-                switchModel={() => setSwitchingModel(selected)}
-                changeMachine={() => setMachineOf(selected)}
               />
             )}
           </div>
         </header>
+        {finding && <SessionFinder list={sessions.list} close={() => setFinding(false)} select={id => { select(id); setFinding(false); }} />}
+        <Shortcuts open={shortcuts} setOpen={setShortcuts} modifier={modifier} finding={finding}
+          find={() => { setPeeking(false); setFinding(!finding); }} sidebar={toggleSidebar}
+          create={() => setCreating(true)} settings={() => setSettingsOpen(true)} />
         <div className="flex min-h-0 flex-1">
-          {sidebar("hidden md:flex")}
-          <main className="min-w-0 flex-1">
+          <aside onMouseEnter={() => peek(true)} onMouseLeave={() => peek(false)}
+            className={cn("hidden w-72 shrink-0 bg-panel md:flex", !pinned && "absolute inset-y-2 top-12 left-2 z-30 overflow-hidden rounded-xl border shadow-xl", !pinned && !peeking && "invisible has-[[aria-haspopup=menu][aria-expanded=true]]:visible")}>
+            {sidebar("h-full w-full")}
+          </aside>
+          <main className={cn("min-w-0 flex-1 overflow-hidden bg-background md:mr-2 md:mb-2 md:rounded-xl md:border md:border-border/70", !pinned && "md:ml-2")}>
             <AnimatePresence mode="wait" initial={false}>
               <motion.div
                 key={`${props.who.user}/${selected}`}
@@ -318,6 +367,7 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
                     report={report}
                     me={me}
                     connect={() => setLinking(true)}
+                    changed={sessions.refresh}
                     shown={settings.events}
                   />
                 )}
@@ -325,7 +375,6 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
             </AnimatePresence>
           </main>
         </div>
-        <StatusBar info={info} status={selected ? status : null} />
       </div>
       <Sheet open={browsing} onOpenChange={setBrowsing}>
         <SheetContent side="left" className="w-64 gap-0 border-0 p-0" showCloseButton={false}>
@@ -364,20 +413,6 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
       />
       <ChatGptDialog who={props.who} declared={!!props.become} open={linking} setOpen={setLinking} />
       <SyncDialog id={syncing} who={props.who} declared={!!props.become} close={() => setSyncing(null)} />
-      <ModelDialog
-        info={switchingModel ? sessions.list.find((s) => s.id === switchingModel) : undefined}
-        who={props.who}
-        me={me}
-        connect={() => setLinking(true)}
-        changed={sessions.refresh}
-        close={() => setSwitchingModel(null)}
-      />
-      <MachineDialog
-        info={machineOf ? sessions.list.find((s) => s.id === machineOf) : undefined}
-        who={props.who}
-        changed={sessions.refresh}
-        close={() => setMachineOf(null)}
-      />
       <AnthropicKeyDialog open={keying} who={props.who} me={me} changed={refreshMe} close={() => setKeying(false)} />
       <SettingsDialog open={settingsOpen} who={props.who} settings={settings} change={changeSettings} close={() => setSettingsOpen(false)} />
       <AboutDialog open={aboutOpen} who={props.who} session={info} status={selected ? status : null} close={() => setAboutOpen(false)} />
@@ -410,57 +445,10 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
 function SessionTitle({ info, selected }: { info?: SessionInfo; selected: string }) {
   const named = useTitles().get(selected);
   return (
-    <h1 className="flex min-w-0 items-baseline gap-2.5 self-center px-3 text-[13px] font-normal md:px-4" title={named?.description}>
+    <h1 className="flex min-w-0 items-baseline gap-2.5 self-center px-1 text-sm font-medium md:px-4 [&>span+span]:font-normal" title={named?.description}>
       <span className="max-w-full shrink-0 truncate text-strong">{info ? api.title(info, named) : selected ? "Session" : ""}</span>
-      {named?.description && <span className="hidden truncate text-muted-foreground lg:inline">{named.description}</span>}
+      {info && named && <span className="hidden truncate text-xs text-muted-foreground lg:inline">{api.place(info)}</span>}
     </h1>
-  );
-}
-
-/** What's known of the session open: chlive's connection, its player, the turn, the model. */
-/** What a starting session waits on, in the status bar. */
-const STARTING = { machine: "Starting", workspace: "Workspace", turn: "Starting turn" } as const;
-
-function StatusBar({ info, status }: { info?: SessionInfo; status: LiveStatus | null }) {
-  const live = !status
-    ? null
-    : status.log === "live"
-      ? { dot: "bg-success", label: "Live" }
-      : status.log === "error"
-        ? { dot: "bg-destructive", label: status.error ? `Offline: ${status.error}` : "Offline" }
-        : { dot: "bg-primary", label: "Connecting" };
-  const player = info?.player;
-  return (
-    <footer className="flex h-6 shrink-0 items-center gap-4 overflow-hidden bg-panel px-3 text-[11.5px] whitespace-nowrap text-muted-foreground">
-      {live && (
-        <span className="flex items-center gap-1.5">
-          <span aria-hidden="true" className={cn("size-1.5 rounded-full", live.dot)} />
-          {live.label}
-        </span>
-      )}
-      {info &&
-        (player ? (
-          <span>
-            Player {player.subject.replace(/^player:/, "").slice(0, 8)} · epoch {info.epoch}
-            {status?.version ? ` · ${status.version}` : ""}
-            {player.attached ? "" : " · away"}
-          </span>
-        ) : (
-          !status?.needsInput && <span>Idle</span>
-        ))}
-      {status?.needsInput && <span role="status" className="text-primary-text">Input needed</span>}
-      {status?.running && <span className="text-primary-text">Working</span>}
-      {status?.startup && !status.running && <span className="text-primary-text">{STARTING[status.startup]}</span>}
-      <span className="flex-1" />
-      {info && (
-        <span className="hidden sm:inline">
-          {info.spec.model}
-          {info.spec.effort ? ` · ${info.spec.effort}` : ""}
-          {info.spec.resources ? ` · ${machine.brief(info.spec.resources)}` : ""}
-        </span>
-      )}
-      {status && status.context > 0 && <span className="hidden sm:inline">{tokens(status.context)} context</span>}
-    </footer>
   );
 }
 
@@ -508,10 +496,10 @@ function Account(props: {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        render={<button type="button" className="flex w-full items-center gap-2 rounded-[5px] p-1.5 text-left hover:bg-accent aria-expanded:bg-accent" />}
+        render={<button type="button" className="flex w-full items-center gap-2 rounded-lg p-1.5 text-left hover:bg-accent aria-expanded:bg-accent" />}
       >
-        <Avatar className="size-6 rounded-[5px]">
-          <AvatarFallback className="rounded-[5px] bg-secondary text-[10px] text-subtle">{initials(props.who.user)}</AvatarFallback>
+        <Avatar className="size-7 rounded-full">
+          <AvatarFallback className="rounded-full bg-secondary text-xs text-subtle">{initials(props.who.user)}</AvatarFallback>
         </Avatar>
         <span className="min-w-0 flex-1 truncate text-xs text-subtle">{props.who.user.replace(/^user:/, "")}</span>
         <ChevronsUpDownIcon className="size-3.5 text-dim" />
