@@ -2,6 +2,21 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.23 (2026-12-13)
+
+### Added
+- Coders can ask questions and request secrets. The session waits for an answer and resumes when the owner responds.
+- The web app saves private drafts, searches sessions with ⌘/Ctrl+K and shows keyboard shortcuts with ⌘/Ctrl+/.
+- The context ring shows the last measured reply and compaction threshold. Turn and session breakdowns estimate equivalent API costs, including on ChatGPT plans.
+
+### Changed
+- The player discovers each model's context window and compacts at 90% of it. Owners can set a lower budget in the model picker. A timer shows when compaction is running.
+- The redesigned chat groups tool activity, previews file diffs and keeps model and machine controls next to the composer on desktop and phones.
+- File reads default to 300 lines. Search, fetch and edit results are shorter, and repeated compactions retain a bounded list of recent files.
+
+### Fixed
+- Context estimates no longer reuse measurements from imported agents or count omitted images as full visual input. Switching to a smaller window no longer risks overrunning the fallback transcript.
+
 ## 0.1.22 (2026-12-12)
 
 ### Fixed
