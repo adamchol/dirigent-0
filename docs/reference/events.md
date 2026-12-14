@@ -51,6 +51,9 @@ Who may write which kinds is enforced by chlive: owners write `user_message`, `u
 | Kind | Fields | |
 |---|---|---|
 | `user_message` | `text`, `via`? | A message. `via`: the dirigent session that sent it. |
+| `queued_message` | `text`, `attachments`? | Wait for a separate turn even if the player is running. |
+| `queue_change` | `input`, `action`, `text`? | Request `edit` (with text), `cancel`, or `steer` for a queued message. |
+| `queue_applied` | `change` | Player acknowledgement of a queue change. Edits and cancellations take effect here, not at the request. Promotion uses `steered`. |
 | `user_interrupt` | `turn` | Interrupt that turn. |
 | `session_update` | `session`, `offset`, `update`, `reply`? | (A dirigent's log.) A session it follows finished a turn, failed or stopped; `reply` is its last. |
 | `secret_answered` | `session`, `name`, `provided`, `call` | (A dirigent's log.) The owner provided or declined a requested secret; never its value. |
