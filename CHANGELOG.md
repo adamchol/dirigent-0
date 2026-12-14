@@ -2,6 +2,19 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.24 (2026-12-14)
+
+### Added
+- Queue messages for separate turns or steer the running turn. Edit, cancel or promote queued messages before the player takes them. The queue survives restarts.
+- The context panel shows where the window came from and whether a session cap lowered it.
+
+### Changed
+- Auto prefers the linked plan's maximum context window. GPT-6.3 Astra falls back to 1.05M tokens and compacts at 90% of the smaller of the working budget and its 922k input limit.
+- User messages have distinct bubbles. Stop replaces the Send arrow during a turn. Tool activity updates in short batches and attached images animate in.
+
+### Fixed
+- Apple shortcuts leave Control free for text navigation. Selected drafts remain readable, expanded notes align with their headers, and search previews and summaries render Markdown.
+
 ## 0.1.23 (2026-12-13)
 
 ### Added
