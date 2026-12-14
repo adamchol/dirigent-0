@@ -4,6 +4,7 @@
 // (dev), the user chosen in the account menu; in `oidc`, whoever signed in with Google.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { modifier } from "./keys.ts";
 import { LiveClient, defaultUrl } from "@chlive/client";
 import { LiveClientProvider } from "@chlive/client/react";
 import { AnimatePresence, motion } from "motion/react";
@@ -192,7 +193,6 @@ function Page(props: { who: Who; become?: (user: string) => void; signOut?: () =
   const [finding, setFinding] = useState(false);
   const [pinned, setPinned] = useState(() => remembered("dirigent.layout", "pinned") !== "hover");
   const [peeking, setPeeking] = useState(false);
-  const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
   const [shortcuts, setShortcuts] = useState(false);
   const hoverTimer = useRef<number | undefined>(undefined);
   function peek(open: boolean) {

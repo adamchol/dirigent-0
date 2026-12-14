@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { command } from "./keys.ts";
 import { authHeaders, type Who } from "./api.ts";
 
 // A single writer per mounted composer. If typing continues during a save, only the newest
@@ -98,17 +99,18 @@ export function DraftEditor(props: { text: string; change: (text: string) => voi
     if (matchMedia("(pointer:fine)").matches && !document.querySelector('[role="dialog"]')) box.current?.focus();
   }, []);
   return (
-    <div className="grid grid-cols-1 text-base leading-6 md:text-[15px]">
-      <div aria-hidden ref={mirror} className="draft-text pointer-events-none overflow-hidden text-foreground">{highlight(props.text)}{"\n"}</div>
+    <div className="isolate grid grid-cols-1 text-base leading-6 md:text-[15px]">
+      <div aria-hidden ref={mirror} className="draft-text pointer-events-none z-10 overflow-hidden text-foreground select-none">{highlight(props.text)}{"\n"}</div>
       <textarea id="message" aria-label="Message" rows={1} ref={box} readOnly={props.busy} value={props.text}
-        className="draft-text relative block min-h-8 w-full resize-none overflow-y-auto bg-transparent text-transparent caret-strong outline-none field-sizing-content placeholder:text-dim selection:bg-primary/25 md:min-h-14"
+        className="draft-text relative block min-h-8 w-full resize-none overflow-y-auto bg-transparent text-transparent caret-strong outline-none field-sizing-content placeholder:text-dim md:min-h-14"
         placeholder={props.running ? "Steer the running turn…" : "Message the session…"}
         onScroll={e => { if (mirror.current) mirror.current.scrollTop = e.currentTarget.scrollTop; }}
         onChange={e => props.change(e.target.value)}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Escape") { e.preventDefault(); e.currentTarget.blur(); }
-          if (e.key === "Enter" && !e.shiftKey && (e.metaKey || e.ctrlKey || !matchMedia("(pointer:coarse)").matches)) props.submit(e);
+          if (e.key !== "Enter" || e.shiftKey || e.altKey) return;
+          if (command(e) || (!e.ctrlKey && !e.metaKey && !matchMedia("(pointer:coarse)").matches)) props.submit(e);
         }} />
     </div>
   );

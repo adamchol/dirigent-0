@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import * as api from "./api.ts";
 import { previewText, score, type Excerpt } from "./search.ts";
+import { Markdown } from "./Markdown.tsx";
 import { useTitles } from "./Rename.tsx";
 import { StateDot, useByActivity, usePendingInputs } from "./Sessions.tsx";
 
@@ -70,7 +71,8 @@ export function SessionFinder(props: { list: api.SessionInfo[]; select: (id: str
             onKeyDown={e => {
               if (e.nativeEvent.isComposing || !current) return;
               if (e.key === "Enter") { e.preventDefault(); props.select(current.s.id); return; }
-              const step = e.key === "ArrowDown" || (e.ctrlKey && e.key === "n") ? 1 : e.key === "ArrowUp" || (e.ctrlKey && e.key === "p") ? -1 : 0;
+              if (e.ctrlKey || e.metaKey || e.altKey) return;
+              const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
               if (step) { e.preventDefault(); setCursor(matches[(index + step + matches.length) % matches.length]!.s.id); }
             }} />
         </div>
@@ -88,8 +90,12 @@ export function SessionFinder(props: { list: api.SessionInfo[]; select: (id: str
             {current && <>
               <h3 className="text-base font-medium text-strong">{current.title}</h3>
               <p className="mt-1 text-xs text-muted-foreground">{current.place} · {pending.has(current.s.id) ? "Input needed" : api.state(current.s)}</p>
-              {current.user && <p className="my-6 border-l-2 border-primary/60 pl-3 whitespace-pre-wrap">{current.user}</p>}
-              <p className="mt-4 leading-relaxed whitespace-pre-wrap text-subtle">{current.assistant || current.description || (!current.user && !loading && "No messages yet")}</p>
+              {current.user && <div className="my-6 border-l-2 border-primary/60 pl-3 [&_p]:whitespace-pre-wrap"><Markdown text={current.user} /></div>}
+              <div className="mt-4 text-subtle">
+                {current.assistant || current.description
+                  ? <Markdown text={current.assistant || current.description} />
+                  : !current.user && !loading && "No messages yet"}
+              </div>
             </>}
           </div>
         </div>
