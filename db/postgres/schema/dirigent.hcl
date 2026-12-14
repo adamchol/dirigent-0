@@ -138,8 +138,9 @@ function "dirigent.grant_insert_kinds" {
     DECLARE
       who text;
       wanted text[];
-      inputs text[] := ARRAY['user_message', 'user_interrupt', 'titled', 'secret_answered', 'question_answered'];
-      every_kind text[] := inputs || ARRAY[
+      inputs text[] := ARRAY['user_message', 'user_interrupt', 'titled', 'secret_answered', 'question_answered',
+        'queued_message', 'queue_change'];
+      every_kind text[] := inputs || ARRAY['queue_applied',
         'player_attached', 'player_detached', 'player_failed', 'workspace_ready',
         'workspace_restored', 'checkpoint', 'checkpoint_failed', 'turn_started', 'steered',
         'model_delta', 'assistant_message', 'model_cancelled', 'error', 'compaction_started', 'compacted',
