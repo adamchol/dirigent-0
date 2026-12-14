@@ -231,6 +231,8 @@ pub struct History {
     /// Entries from here on came after the last compaction or import, so their usage measures the
     /// context as it is now.
     measured_from: usize,
+    /// A failed summary must not trigger more speculative calls on the same history.
+    cold_disabled: bool,
     /// Where the last player ran (`None` within: the cluster's VM), once one attached.
     environment: Option<Option<String>>,
 }
@@ -245,6 +247,11 @@ impl History {
     }
 
     pub fn push(&mut self, id: &str, ev: &Event) {
+        if matches!(ev, Event::CompactionFailed { .. }) {
+            self.cold_disabled = true;
+        } else if matches!(ev, Event::Compacted { .. } | Event::Imported { .. }) {
+            self.cold_disabled = false;
+        }
         if let Event::PlayerAttached { environment, .. } = ev {
             let was = self.environment.replace(environment.clone());
             if was.is_some_and(|was| was != *environment) {
@@ -323,6 +330,28 @@ impl History {
             }
             None => fixed + chars(&self.entries) / CHARS_PER_TOKEN,
         }
+    }
+
+    /// A single cold start (or a provider switch) is normal. Don't keep resending
+    /// large prompts at nearly full price when the next two calls are cold too.
+    pub fn cold_prefix(&self) -> bool {
+        if self.cold_disabled {
+            return false;
+        }
+        let mut cold = 0;
+        for (_, entry) in self.entries[self.measured_from..].iter().rev() {
+            if let Entry::Assistant { usage: u, .. } = entry {
+                let prompt = u.input + u.cache_read + u.cache_write;
+                if prompt < 64_000 || u.cache_read >= prompt / 4 {
+                    return false;
+                }
+                cold += 1;
+                if cold == 3 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Where a compaction would keep from, so that at most about `keep` tokens stay as they
@@ -668,6 +697,43 @@ mod tests {
 
     fn history(events: &[Event]) -> History {
         History::from_events(&logged(events))
+    }
+
+    #[test]
+    fn cold_prefix_requires_three_large_low_reuse_prompts_since_compaction() {
+        let reply = |input, cache_read| Event::AssistantMessage {
+            content: vec![text("reply")],
+            stop_reason: StopReason::EndTurn,
+            usage: Usage {
+                input,
+                cache_read,
+                ..Default::default()
+            },
+            call: None,
+        };
+        let cold = reply(64_000, 0);
+        let mut h = history(&[user("task"), cold.clone(), cold.clone()]);
+        assert!(!h.cold_prefix());
+        h.push("e3", &reply(48_000, 16_000));
+        assert!(!h.cold_prefix());
+        h.push("e4", &cold);
+        h.push("e5", &cold);
+        assert!(!h.cold_prefix());
+        h.push("e6", &cold);
+        assert!(h.cold_prefix());
+        h.push(
+            "failed",
+            &Event::CompactionFailed {
+                message: "error".into(),
+            },
+        );
+        assert!(!h.cold_prefix());
+        h.push("e7", &compacted("summary", "e4"));
+        assert!(!h.cold_prefix());
+        for i in 8..11 {
+            h.push(&format!("e{i}"), &reply(63_999, 0));
+        }
+        assert!(!h.cold_prefix());
     }
 
     fn messages(events: &[Event]) -> Vec<Message> {

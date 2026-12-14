@@ -74,6 +74,15 @@ impl Model {
         crate::context::prompt_budget(&self.settings, self.budget()) * 9 / 10
     }
 
+    fn compact_for_reuse(&self, history: &History) -> bool {
+        self.settings.provider == dirigent_protocol::control::Provider::Chatgpt
+            && self.settings.context_limit.is_none()
+            && history.cold_prefix()
+            && history
+                .cut(self.keep())
+                .is_some_and(|(_, dropped)| dropped >= 24_000)
+    }
+
     /// The tokens a compaction keeps as they are.
     fn keep(&self) -> u64 {
         (self.budget() / 10).min(20_000)
@@ -783,9 +792,16 @@ impl Run<'_> {
         let may_compact = !t.compacted;
         let token = t.token.clone();
         let notes = self.memory_index.as_ref().map_or(0, String::len) as u64 / CHARS_PER_TOKEN;
-        if may_compact && self.history.tokens(self.fixed + notes) >= self.model.trigger() {
-            self.compact();
-            return;
+        if may_compact {
+            let normal = self.history.tokens(self.fixed + notes) >= self.model.trigger();
+            let cold = !normal && self.model.compact_for_reuse(&self.history);
+            if normal || cold {
+                if cold {
+                    info!("compacting early after three large prompts with low cache reuse");
+                }
+                self.compact();
+                return;
+            }
         }
         let mut req = self.request();
         let attachments = self.ctx.attachments.clone();
@@ -1124,6 +1140,7 @@ fn log_event(ev: &Event) {
                 input = usage.input,
                 output = usage.output,
                 cache_read = usage.cache_read,
+                cache_write = usage.cache_write,
                 tool_calls = calls,
                 "assistant: {text}"
             );
@@ -2760,6 +2777,42 @@ mod tests {
     }
 
     #[test]
+    fn early_summary_only_for_auto_plan_with_significant_repeated_uncached_history() {
+        let mut model = Model {
+            settings: mock_settings(),
+            provider: Arc::new(MockProvider::default()),
+            context_window: 872_000,
+            window_source: dirigent_protocol::WindowSource::Provider,
+            title_model: "mock".into(),
+            title_effort: None,
+        };
+        let mut history = History::default();
+        let reply = |input, cache_read| Event::AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text: "a".repeat(80_000),
+            }],
+            stop_reason: StopReason::EndTurn,
+            usage: dirigent_protocol::Usage {
+                input,
+                cache_read,
+                ..Default::default()
+            },
+            call: None,
+        };
+        for id in ["1", "2", "3"] {
+            history.push(id, &reply(200_000, 0));
+        }
+        assert!(!model.compact_for_reuse(&history));
+        model.settings.provider = dirigent_protocol::control::Provider::Chatgpt;
+        assert!(model.compact_for_reuse(&history));
+        model.settings.context_limit = Some(400_000);
+        assert!(!model.compact_for_reuse(&history));
+        model.settings.context_limit = None;
+        history.push("4", &reply(5_000, 195_000));
+        assert!(!model.compact_for_reuse(&history));
+    }
+
+    #[test]
     fn context_cap_changes_the_trigger_without_enlarging_the_model_window() {
         let mut model = Model {
             settings: mock_settings(),
@@ -2793,6 +2846,8 @@ mod tests {
 
     /// Compacts at 9k tokens and keeps 1k; the window of the model `small` too.
     const SMALL: u64 = 10_000;
+    // One capped Read (16 KiB) should take these proactive compaction tests past 90%.
+    const READ_WINDOW: u64 = 4_000;
 
     const FIRST: &str = "the first message, which a compaction drops. ";
 
@@ -2827,7 +2882,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_context_near_the_window_is_compacted_before_the_call() {
-        let h = resumed_with(Vec::new(), SMALL);
+        let h = resumed_with(Vec::new(), READ_WINDOW);
         let read = read_after_a_turn(
             &h,
             40_000,
@@ -3147,7 +3202,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_compaction_renames_the_session_from_its_summary() {
-        let h = resumed_with(Vec::new(), SMALL);
+        let h = resumed_with(Vec::new(), READ_WINDOW);
         read_after_a_turn(
             &h,
             40_000,
@@ -3168,7 +3223,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_name_is_kept_through_compactions_until_released() {
-        let h = resumed_with(Vec::new(), SMALL);
+        let h = resumed_with(Vec::new(), READ_WINDOW);
         h.tx.send(("in-rename".into(), titled("Mine", "As I named it.", true)))
             .await
             .unwrap();

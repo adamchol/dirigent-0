@@ -2,7 +2,7 @@ The conversation so far is about to be compacted: your reply will replace it, an
 
 Leave these instructions and the compaction itself out of the summary: the work goes on after it as if the conversation had not been interrupted.
 
-If the conversation opens with an earlier summary, carry its content forward and bring it up to date rather than summarizing the summary.
+Keep the handoff concise (aim for under 800 words). Update any earlier summary rather than copying it. Drop resolved errors, superseded plans and redundant file lists. Preserve the active goal, constraints, unresolved risks and exact details needed to resume.
 
 Use exactly these sections:
 
