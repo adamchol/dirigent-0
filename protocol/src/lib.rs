@@ -59,11 +59,25 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSource {
+    Provider,
+    Fallback,
+    Override,
+    Mock,
+}
+
 /// What actually served a call: the session can switch models while it's in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallInfo {
     pub model: String,
     pub context_window: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_source: Option<WindowSource>,
+    /// Only present when a session cap lowered the resolved window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_at: Option<u64>,
 }

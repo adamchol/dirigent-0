@@ -474,7 +474,8 @@ fn model_maker(cli: &'static Args, lease: &Lease, session: String) -> agent::Mak
     Box::new(move |settings| {
         let (key, plan, session, mock) = (key.clone(), plan.clone(), session.clone(), mock.clone());
         Box::pin(async move {
-            let context_window = context::window(cli, &settings, &key, &plan).await;
+            let (context_window, window_source) =
+                context::window(cli, &settings, &key, &plan).await;
             let provider: Arc<dyn Provider> = match (mock, settings.provider) {
                 (Some(mock), _) => mock,
                 (None, ModelProvider::Anthropic) => Arc::new(
@@ -496,6 +497,7 @@ fn model_maker(cli: &'static Args, lease: &Lease, session: String) -> agent::Mak
                 settings,
                 provider,
                 context_window,
+                window_source,
                 title_model: cli.title_model.clone().unwrap_or(title_model),
                 title_effort,
             })

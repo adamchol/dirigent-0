@@ -158,6 +158,8 @@ mod tests {
                 call: Some(crate::CallInfo {
                     model: "gpt-5.5".into(),
                     context_window: 272_000,
+                    window_source: Some(crate::WindowSource::Provider),
+                    uncapped_window: Some(400_000),
                     compact_at: Some(244_800),
                 }),
                 usage: Usage {
@@ -185,6 +187,8 @@ mod tests {
                 call: Some(crate::CallInfo {
                     model: "gpt-5.5".into(),
                     context_window: 272_000,
+                    window_source: Some(crate::WindowSource::Provider),
+                    uncapped_window: Some(400_000),
                     compact_at: Some(244_800),
                 }),
                 usage: Usage {
