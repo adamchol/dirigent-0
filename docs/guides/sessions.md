@@ -39,7 +39,9 @@ replace discovery with `DIRIGENT_CONTEXT_WINDOW` on the player.
 
 Set a lower budget to reduce the cost of long sessions. The session's `context_limit` in tokens
 (minimum 32,000; omit or set to null for Auto) can lower but never raise the player's window.
-[Compaction](agent.md#compaction) starts at 90%: 900k on a 1M window, or 360k with a 400k cap.
+[Compaction](agent.md#compaction) normally starts at 90%: 900k on a 1M window, or 360k with a 400k cap.
+On ChatGPT, Auto also compacts early after sustained low prompt-cache reuse. Set an explicit
+budget to disable this heuristic. Longer prompts may cost more even when cached.
 For GPT-6.3 Astra, the [922k input limit](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
 limits the trigger to 829,800 even with a 1.05M total window. The usage panel shows the window,
 source, any binding session cap and trigger of the last measured reply, not the next request.

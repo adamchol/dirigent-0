@@ -12,7 +12,7 @@ function Breakdown({ usage: u }: { usage: Totals }) {
       <dl className="grid grid-cols-[1fr_auto] gap-y-1.5 text-subtle [&_dd]:text-right [&_dd]:text-foreground">
         <dt>Input across {calls(u)}</dt><dd>{number(prompt(u))}</dd>
         <dt className="pl-3">Uncached</dt><dd>{number(u.input)}</dd>
-        <dt className="pl-3">Cache reads</dt><dd>{number(u.cache_read)}</dd>
+        <dt className="pl-3">Cache reads{prompt(u) > 0 && ` · ${Math.round(100 * u.cache_read / prompt(u))}% of input`}</dt><dd>{number(u.cache_read)}</dd>
         {u.cache_write > 0 && <><dt className="pl-3">Cache writes</dt><dd>{number(u.cache_write)}</dd></>}
         <dt>Output</dt><dd>{number(u.output)}</dd>
         {u.compactions > 0 && <><dt>Compactions included</dt><dd>{number(u.compactions)}</dd></>}
@@ -78,7 +78,8 @@ export function UsagePanel({ meter, running, open, onOpenChange, pending }: Pane
             {c.uncapped && `Session cap · ${number(c.uncapped)} before cap · `}
             {c.source === "fallback" ? "Fallback · provider window unavailable" : c.source === "override" ? "Operator override" : c.source === "mock" ? "Mock" : "Provider"}
           </p>}
-          <p>Last prompt + output, before new tool results. {c.window && c.compactAt && `Auto-compaction at ${number(c.compactAt)} tokens (${Math.round(100 * c.compactAt / c.window)}%${c.assumed ? ", legacy default" : ""}).`}</p>
+          <p>Last prompt + output, before new tool results. {c.window && c.compactAt && `Normal compaction threshold: ${number(c.compactAt)} tokens (${Math.round(100 * c.compactAt / c.window)}%${c.assumed ? ", legacy default" : ""}).`}</p>
+          {meter.settings?.provider === "chatgpt" && !meter.settings.context_limit && <p className="text-muted-foreground">Auto may compact earlier after three large prompts with low reported cache reuse.</p>}
         </div> : <p className="text-subtle">Waiting for a measured reply{session.compactions ? " after compaction" : ""}.</p>}
         <div className="space-y-2 border-t pt-3">
           <div className="flex justify-between text-sm font-medium">Session · API estimate <span>{pending ? "—" : dollars(session)}</span></div>
