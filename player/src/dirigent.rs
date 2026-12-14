@@ -789,20 +789,16 @@ fn condense(log: &[EventRow], turns: usize) -> String {
     let mut fold = Fold::default();
     let mut notes: Vec<String> = Vec::new();
     let mut all: Vec<TurnSummary> = Vec::new();
-    let mut queued: HashMap<String, String> = HashMap::new();
     for row in log {
         let Ok(ev) = row.event() else { continue };
-        if let Some(text) = ev.input() {
-            queued.insert(row.id.clone(), text);
-        }
-        fold.apply(&row.id, &ev);
+        let handled = fold.apply(&row.id, &ev);
         match ev {
-            Event::TurnStarted { input } => all.push(TurnSummary {
-                inputs: queued.remove(&input).into_iter().collect(),
+            Event::TurnStarted { .. } => all.push(TurnSummary {
+                inputs: handled.and_then(|m| m.input()).into_iter().collect(),
                 ..Default::default()
             }),
-            Event::Steered { input } => {
-                if let (Some(t), Some(text)) = (all.last_mut(), queued.remove(&input)) {
+            Event::Steered { .. } => {
+                if let (Some(t), Some(text)) = (all.last_mut(), handled.and_then(|m| m.input())) {
                     t.inputs.push(text);
                 }
             }

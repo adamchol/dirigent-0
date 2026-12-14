@@ -131,6 +131,14 @@ pub enum TurnEndReason {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum QueueAction {
+    Edit { text: String },
+    Cancel,
+    Steer,
+}
+
 /// One event of a session's log. Users write messages and interrupts; the player writes the
 /// rest, recording which messages it took and how each turn ended. Ids are other rows' `id`s
 /// (see [`rows::EventRow`]); a turn's id is its `TurnStarted`'s.
@@ -187,6 +195,19 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<attachment::Attachment>,
     },
+    /// Always start a separate turn, even when received mid-call.
+    QueuedMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<attachment::Attachment>,
+    },
+    QueueChange {
+        input: String,
+        #[serde(flatten)]
+        action: QueueAction,
+    },
+    /// A player accepted an edit/cancellation before taking the input.
+    QueueApplied { change: String },
     /// From a user: stop the turn `turn`, the one they saw running.
     UserInterrupt { turn: String },
     /// From the player: a turn on the message `input`.
@@ -330,6 +351,9 @@ impl Event {
         "checkpoint",
         "checkpoint_failed",
         "user_message",
+        "queued_message",
+        "queue_change",
+        "queue_applied",
         "user_interrupt",
         "turn_started",
         "steered",
@@ -356,7 +380,9 @@ impl Event {
 
     pub fn as_message(&self) -> Self {
         let attachments = match self {
-            Self::UserMessage { attachments, .. } => attachments.clone(),
+            Self::UserMessage { attachments, .. } | Self::QueuedMessage { attachments, .. } => {
+                attachments.clone()
+            }
             _ => vec![],
         };
         Self::UserMessage {
@@ -370,7 +396,9 @@ impl Event {
     /// to a secret's request; `None` for anything else.
     pub fn input(&self) -> Option<String> {
         match self {
-            Event::UserMessage { text, .. } => Some(text.clone()),
+            Event::UserMessage { text, .. } | Event::QueuedMessage { text, .. } => {
+                Some(text.clone())
+            }
             Event::SessionUpdate {
                 session,
                 offset,
@@ -436,6 +464,9 @@ mod tests {
             | Event::Checkpoint { .. }
             | Event::CheckpointFailed { .. }
             | Event::UserMessage { .. }
+            | Event::QueuedMessage { .. }
+            | Event::QueueChange { .. }
+            | Event::QueueApplied { .. }
             | Event::UserInterrupt { .. }
             | Event::TurnStarted { .. }
             | Event::Steered { .. }
@@ -493,6 +524,15 @@ mod tests {
                 attachments: vec![],
                 via: None,
             },
+            Event::QueuedMessage {
+                text: s(),
+                attachments: vec![],
+            },
+            Event::QueueChange {
+                input: s(),
+                action: QueueAction::Cancel,
+            },
+            Event::QueueApplied { change: s() },
             Event::UserInterrupt { turn: s() },
             Event::TurnStarted { input: s() },
             Event::Steered { input: s() },

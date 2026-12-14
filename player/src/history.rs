@@ -162,6 +162,9 @@ impl Entry {
             | Event::WorkspaceRestored { .. }
             | Event::Checkpoint { .. }
             | Event::CheckpointFailed { .. }
+            | Event::QueuedMessage { .. }
+            | Event::QueueChange { .. }
+            | Event::QueueApplied { .. }
             | Event::UserInterrupt { .. }
             | Event::SessionUpdate { .. }
             | Event::TurnStarted { .. }

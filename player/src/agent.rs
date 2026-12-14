@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -200,7 +199,7 @@ impl Agent {
             memory_index: self.memory.as_ref().and_then(|m| m.index()),
             ctx: Arc::new(ctx),
             turn: None,
-            queue: fold.queued().iter().cloned().collect(),
+            queue: fold,
             tx,
             title,
             hold,
@@ -211,7 +210,8 @@ impl Agent {
         if let (None, Some(first)) = (&run.title, first) {
             run.name(&first);
         }
-        let closing = close_unfinished(&handled, fold.open().and_then(|t| t.interrupt.clone()));
+        let closing =
+            close_unfinished(&handled, run.queue.open().and_then(|t| t.interrupt.clone()));
         if !closing.is_empty() {
             warn!("the log ends mid-turn; closing that turn");
         }
@@ -220,7 +220,7 @@ impl Agent {
         }
         info!(
             events = log.len(),
-            queued = run.queue.len(),
+            queued = run.queue.queued().len(),
             "session started"
         );
         let mut client = true;
@@ -273,7 +273,7 @@ impl Agent {
                     Some((id, ev)) => run.input(id, ev).await,
                     None => {
                         client = false;
-                        run.queue.clear();
+                        run.queue = Fold::default();
                         // Nobody is listening: stop the work and let it drain.
                         if let Some(t) = &mut run.turn {
                             t.interrupted = true;
@@ -355,6 +355,9 @@ pub fn close_unfinished(events: &[(String, Event)], interrupt: Option<String>) -
             | Event::WorkspaceRestored { .. }
             | Event::Checkpoint { .. }
             | Event::CheckpointFailed { .. }
+            | Event::QueuedMessage { .. }
+            | Event::QueueChange { .. }
+            | Event::QueueApplied { .. }
             | Event::UserInterrupt { .. }
             | Event::SessionUpdate { .. }
             | Event::TurnStarted { .. }
@@ -409,7 +412,7 @@ struct Run<'a> {
     ctx: Arc<ToolCtx>,
     turn: Option<Turn>,
     /// Inputs waiting for a turn of their own: `(id, user_message)`.
-    queue: VecDeque<(String, Event)>,
+    queue: Fold,
     tx: Tx,
     /// The session's title and description, the log's last; none until it's named.
     title: Option<(String, String)>,
@@ -424,23 +427,17 @@ impl Run<'_> {
     /// An event a user appended, with its id.
     async fn input(&mut self, id: String, ev: Event) {
         match ev {
+            Event::QueuedMessage { .. } | Event::QueueChange { .. } => {
+                self.queue.apply(&id, &ev);
+                self.apply_changes().await;
+            }
             Event::UserMessage { .. }
             | Event::SessionUpdate { .. }
             | Event::QuestionAnswered { .. }
             | Event::SecretAnswered { .. } => {
-                let text = ev.as_message();
-                if self.turn.is_none() {
-                    self.queue.push_back((id, text));
-                    return;
-                }
-                info!("input (steers the turn)");
-                let id = self.session.publish(&Event::Steered { input: id }).await;
-                if let Some(client) = &self.ctx.attachments {
-                    client.observe(&text)
-                }
-                self.history.push(&id, &text);
-                if let Some(t) = &mut self.turn {
-                    t.steered = true;
+                self.queue.apply(&id, &ev);
+                if self.turn.is_some() {
+                    self.steer(id).await;
                 }
             }
             Event::UserInterrupt { turn } => match &mut self.turn {
@@ -509,16 +506,48 @@ impl Run<'_> {
         }
     }
 
+    // Serialize edits with turn starts. Replay only changes the message after our
+    // acknowledgement, so an edit racing an already published start cannot rewrite history.
+    async fn apply_changes(&mut self) {
+        while let Some((change, input, action)) = self.queue.changes().first().cloned() {
+            if matches!(action, dirigent_protocol::QueueAction::Steer) && self.turn.is_some() {
+                self.steer(input).await;
+            } else {
+                let event = Event::QueueApplied { change };
+                let id = self.session.publish(&event).await;
+                self.queue.apply(&id, &event);
+            }
+        }
+    }
+
+    async fn steer(&mut self, input: String) {
+        let event = Event::Steered { input };
+        let id = self.session.publish(&event).await;
+        let message = self.queue.apply(&id, &event).expect("queued steer");
+        if let Some(client) = &self.ctx.attachments {
+            client.observe(&message);
+        }
+        self.history.push(&id, &message);
+        if let Some(t) = &mut self.turn {
+            t.steered = true;
+        }
+    }
+
     /// Start a turn on the next queued message, if idle.
     async fn next_turn(&mut self) {
         if self.turn.is_some() {
             return;
         }
-        let Some((input, message)) = self.queue.pop_front() else {
+        self.apply_changes().await;
+        let Some((input, _)) = self.queue.queued().first() else {
             return;
         };
         info!("input (starts a turn)");
-        let id = self.session.publish(&Event::TurnStarted { input }).await;
+        let event = Event::TurnStarted {
+            input: input.clone(),
+        };
+        let id = self.session.publish(&event).await;
+        let message = self.queue.apply(&id, &event).expect("queued turn");
         if let (None, Event::UserMessage { text, .. }) = (&self.title, &message) {
             self.name(text);
         }
@@ -638,6 +667,9 @@ impl Run<'_> {
             | Event::Checkpoint { .. }
             | Event::CheckpointFailed { .. }
             | Event::UserMessage { .. }
+            | Event::QueuedMessage { .. }
+            | Event::QueueChange { .. }
+            | Event::QueueApplied { .. }
             | Event::UserInterrupt { .. }
             | Event::SessionUpdate { .. }
             | Event::TurnStarted { .. }
@@ -1128,6 +1160,9 @@ fn log_event(ev: &Event) {
         | Event::Checkpoint { .. }
         | Event::CheckpointFailed { .. }
         | Event::UserMessage { .. }
+        | Event::QueuedMessage { .. }
+        | Event::QueueChange { .. }
+        | Event::QueueApplied { .. }
         | Event::UserInterrupt { .. }
         | Event::SessionUpdate { .. }
         | Event::TurnStarted { .. }
@@ -1470,6 +1505,9 @@ mod tests {
                 Event::Checkpoint { .. } => "checkpoint".into(),
                 Event::CheckpointFailed { error, .. } => format!("checkpoint failed:{error}"),
                 Event::UserMessage { text, .. } => format!("user:{text}"),
+                Event::QueuedMessage { .. }
+                | Event::QueueChange { .. }
+                | Event::QueueApplied { .. } => e.kind(),
                 Event::UserInterrupt { .. } => "interrupt".into(),
                 Event::SessionUpdate { session, .. } => format!("update:{session}"),
                 Event::TurnStarted { input } => format!("user:{}", text_of(input)),
@@ -1724,6 +1762,73 @@ mod tests {
             .position(|e| matches!(e, Event::AssistantMessage { .. }))
             .unwrap();
         assert!(last_delta < message);
+    }
+
+    #[tokio::test]
+    async fn queued_inputs_can_be_edited_cancelled_and_promoted_mid_call() {
+        use dirigent_protocol::QueueAction;
+        let h = harness();
+        h.provider.reset([
+            Script::text("r1", Duration::from_millis(300)),
+            Script::text("r2", Duration::ZERO),
+            Script::text("r3", Duration::ZERO),
+        ]);
+        h.send("start").await;
+        for text in ["later", "drop", "now"] {
+            h.tx.send((
+                format!("in-{text}"),
+                Event::QueuedMessage {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        }
+        for (target, action) in [
+            (
+                "later",
+                QueueAction::Edit {
+                    text: "edited".into(),
+                },
+            ),
+            ("drop", QueueAction::Cancel),
+            ("now", QueueAction::Steer),
+        ] {
+            h.tx.send((
+                format!("change-{target}"),
+                Event::QueueChange {
+                    input: format!("in-{target}"),
+                    action,
+                },
+            ))
+            .await
+            .unwrap();
+        }
+        let (kinds, reqs) = h.finish(2).await;
+        assert_eq!(
+            kinds,
+            [
+                "user:start",
+                "queue_applied",
+                "queue_applied",
+                "steer:now",
+                "assistant:r1",
+                "assistant:r2",
+                "end:Completed",
+                "user:later",
+                "assistant:r3",
+                "end:Completed"
+            ]
+        );
+        assert_eq!(
+            reqs[2]
+                .messages
+                .iter()
+                .map(|m| m.text())
+                .collect::<Vec<_>>(),
+            ["start", "r1", "now", "r2", "edited"]
+        );
     }
 
     #[tokio::test]
