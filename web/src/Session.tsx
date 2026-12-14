@@ -4,7 +4,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AttachmentSession, useUploads } from "./Attachments.tsx";
-import type { Attachment } from "./events.ts";
+import type { Attachment, Queued, QueueChange } from "./events.ts";
+import { Queue } from "./Queue.tsx";
+import { command, modifier } from "./keys.ts";
 import { priorMeter, PRIOR_USAGE_QUERY } from "./usage.ts";
 import { UsagePanel } from "./UsagePanel.tsx";
 import type { LiveClient } from "@chlive/client";
@@ -31,7 +33,6 @@ import {
 } from "@/components/ui/message-scroller";
 import { Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import * as api from "./api.ts";
 import type { SessionInfo } from "./api.ts";
 import {
@@ -125,7 +126,10 @@ export function Session(props: {
   const complete = !boundary || (usageOpen && prior.status === "live");
   const prefix = useMemo(() => boundary ? priorMeter(complete ? prior.rows : attaches.rows.filter(r => Number(r.offset) < boundary)) : undefined,
     [boundary, complete, prior.rows, attaches.rows]);
-  const { items, openTurn, compactingSince, meter } = useMemo(() => timeline(rows, props.shown, prefix), [rows, props.shown, prefix]);
+  // A queued message may be taken many pages after it was written.
+  const older = useLiveQuery<Row>("select session_id, offset, partition, ts, id, author, kind, data from session_events where session_id = {session:UUID} and kind in ('queued_message','queue_change','queue_applied','turn_started','steered') and offset < {to:UInt64} order by offset",
+    { params: { ...params, to: boundary }, enabled: boundary > 0 });
+  const { items, queue, openTurn, compactingSince, meter } = useMemo(() => timeline(rows, props.shown, prefix, boundary ? older.rows : undefined), [rows, props.shown, prefix, boundary, older.rows]);
   // the user's own messages, shown before chlive has them
   const sending = useMemo(() => new Set([...(log.pending ?? [])].map((r) => r.id)), [log.pending]);
   // the reply being written: the running model call's deltas, while a turn is open
@@ -192,8 +196,8 @@ export function Session(props: {
   }
 
   // a message is for a turn: an idle session is started for it, as a dirigent's send_message does
-  async function send(text: string, attachments: Attachment[]) {
-    return submitInput("user_message", { text, ...(attachments.length ? { attachments } : {}) });
+  async function send(text: string, attachments: Attachment[], queued: boolean) {
+    return submitInput(queued ? "queued_message" : "user_message", { text, ...(attachments.length ? { attachments } : {}) });
   }
 
   async function submitInput(kind: string, data: unknown) {
@@ -333,6 +337,8 @@ export function Session(props: {
         usage={<UsagePanel meter={meter} running={running} open={usageOpen} onOpenChange={setUsageOpen}
           pending={complete ? undefined : prior.status === "error" ? "Earlier usage unavailable" : "Loading earlier calls…"} />}
         send={send}
+        queue={queue}
+        change={data => write("queue_change", data)}
         interrupt={() => openTurn && write("user_interrupt", { turn: openTurn })}
       />
       </AttachmentSession.Provider>
@@ -369,34 +375,36 @@ function Composer(props: {
   who: api.Who; info?: SessionInfo; closed: string | null; running: boolean;
   usage: React.ReactNode;
   me: api.Me | null; connect: () => void; changed: () => void;
-  send: (text: string, attachments: Attachment[]) => Promise<boolean>; interrupt: () => void;
+  send: (text: string, attachments: Attachment[], queued: boolean) => Promise<boolean>; interrupt: () => void;
+  queue: Queued[]; change: (data: QueueChange) => Promise<boolean>;
 }) {
   const [picker, setPicker] = useState<"model" | "machine" | null>(null);
   const draft = useDraft(props.who, props.closed ? undefined : props.info?.id);
   const uploads = useUploads(props.closed !== null);
   const disabled = props.closed !== null || uploads.busy || (!draft.text.trim() && !uploads.attached);
   if (!props.info) return null;
-  if (props.closed) return <div className="flex items-center justify-center gap-2 p-4 text-muted-foreground">{props.closed}{props.usage}</div>;
+  if (props.closed) return <><Queue messages={props.queue} running={props.running} /><div className="flex items-center justify-center gap-2 p-4 text-muted-foreground">{props.closed}{props.usage}</div></>;
   const { spec, environment } = props.info;
   const machine = environment ?? (spec.resources ? `${spec.resources.cpu} vCPU` : "Machine");
   const popup = "w-[min(22rem,calc(100vw-1.5rem))] max-h-(--available-height) overflow-y-auto overscroll-contain rounded-xl p-4 shadow-xl";
 
-  async function submit(e: React.SyntheticEvent) {
+  async function submit(e: React.SyntheticEvent, queued = false) {
     e.preventDefault();
     if (disabled) return;
-    if (await uploads.send(refs => props.send(draft.text.trim(), refs))) draft.change("");
+    if (await uploads.send(refs => props.send(draft.text.trim(), refs, queued))) draft.change("");
   }
 
   return (
     <div {...uploads.handlers} className="mx-auto w-full max-w-[1020px] shrink-0 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-6 md:pb-5 md:pl-32">
       <div className="rounded-2xl border bg-card p-2 shadow-sm transition-colors focus-within:border-muted-foreground/50 md:p-2.5">
+        <Queue messages={props.queue} running={props.running} change={props.change} />
         {uploads.previews}
-        <div className="px-1.5 pt-1"><DraftEditor text={draft.text} change={draft.change} running={props.running} busy={uploads.busy} submit={submit} /></div>
+        <div className="px-1.5 pt-1"><DraftEditor text={draft.text} change={draft.change} running={props.running} busy={uploads.busy} submit={e => submit(e, props.running && command(e))} /></div>
         {draft.warning && <p role="status" className="px-2 py-1 text-xs text-destructive">{draft.warning}</p>}
-        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        <div className="flex items-center gap-1 text-xs text-muted-foreground max-md:flex-wrap">
           <Popover open={picker === "model"} onOpenChange={open => setPicker(open ? "model" : null)}>
             <PopoverTrigger id="model" aria-label="Change model" title={api.settingsLine(api.settingsOf(props.info))}
-              className="flex min-w-0 items-center gap-1.5 rounded-md px-2 py-2 hover:bg-accent hover:text-strong aria-expanded:bg-accent">
+              className="flex min-w-0 items-center gap-1.5 rounded-md px-2 py-2 hover:bg-accent hover:text-strong aria-expanded:bg-accent max-md:flex-1">
               <BoxIcon className="size-3.5 shrink-0" />
               <span className="truncate">{spec.model}{spec.effort && <span className="hidden sm:inline"> · {spec.effort}</span>}</span>
               <ChevronDownIcon className="size-3 shrink-0" />
@@ -416,24 +424,26 @@ function Composer(props: {
               <MachineForm info={props.info} who={props.who} changed={props.changed} close={() => setPicker(null)} />
             </PopoverContent>
           </Popover>
-          <span className="flex-1" />
+          <span className="hidden flex-1 md:block" />
           {props.usage}
-          <AnimatePresence initial={false}>
-            {props.running && !props.closed && (
-              <motion.div key="interrupt" initial={{ opacity: 0, scale: 0.85 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.85 }}>
-                <Tooltip>
-                  <TooltipTrigger
-                    render={<InputGroupButton id="interrupt" type="button" variant="secondary" size="sm" className="h-7 px-2.5" onClick={props.interrupt} />}
-                  >
-                    <SquareIcon className="size-3 fill-current" /> Stop
-                  </TooltipTrigger>
-                  <TooltipContent>Interrupt the turn</TooltipContent>
-                </Tooltip>
-              </motion.div>
-            )}
-          </AnimatePresence>
           {uploads.button}
-          <Button type="button" onClick={submit} aria-label="Send" title="Send (Enter)" size="icon-sm" className="size-8 rounded-full" disabled={disabled}><ArrowUpIcon /></Button>
+          {props.running && (draft.text.trim() || uploads.attached) && (
+            <div className="flex shrink-0 items-center gap-1.5 max-md:order-last max-md:w-full max-md:justify-end max-md:border-t max-md:pt-1.5 md:mr-1">
+              <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={e => submit(e, true)} title={`New turn after this one (${modifier}Enter)`}>
+                Queue <kbd className="hidden opacity-65 md:inline">{modifier}↵</kbd>
+              </Button>
+              <Button type="button" size="sm" disabled={disabled} onClick={e => submit(e)} title="Guide this turn (Enter)">
+                Steer <kbd className="hidden opacity-65 md:inline">↵</kbd>
+              </Button>
+            </div>
+          )}
+          {props.running ? (
+            <Button key="stop" id="interrupt" type="button" onClick={props.interrupt} aria-label="Stop" title={`Interrupt this turn (${modifier}.)`} size="icon-sm" className="size-8 rounded-full">
+              <SquareIcon className="size-3 fill-current" />
+            </Button>
+          ) : (
+            <Button key="send" type="button" onClick={e => submit(e)} aria-label="Send" title="Send (Enter)" size="icon-sm" className="size-8 rounded-full" disabled={disabled}><ArrowUpIcon /></Button>
+          )}
         </div>
       </div>
     </div>

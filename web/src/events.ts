@@ -89,6 +89,9 @@ export type Event =
   | { kind: "checkpoint"; data: { turn: string; snapshot: string } }
   | { kind: "checkpoint_failed"; data: { turn: string; error: string } }
   | { kind: "user_message"; data: { text: string; via?: string; attachments?: Attachment[] } }
+  | { kind: "queued_message"; data: { text: string; attachments?: Attachment[] } }
+  | { kind: "queue_change"; data: QueueChange }
+  | { kind: "queue_applied"; data: { change: string } }
   | {
       kind: "session_update";
       data: {
@@ -167,11 +170,15 @@ export type Item =
   | { t: "turn"; key: string; reason: string; interrupted: boolean; usage: Totals }
   /** Anything else: `dim` for the player's own doings, `mark` for what the conversation should show
    * too, `error` for failures. */
-  | { t: "note"; key: string; kind: string; tone: Tone; text: string; detail?: string };
+  | { t: "note"; key: string; kind: string; tone: Tone; text: string; detail?: string; markdown?: boolean };
 
 export type Tone = "dim" | "mark" | "error";
 
+export type QueueChange = { input: string } & ({ action: "edit"; text: string } | { action: "cancel" | "steer" });
+export type Queued = Extract<Item, { t: "user" }>;
+
 export interface Timeline {
+  queue: Queued[];
   items: Item[];
   /** The turn running (its `turn_started`'s id), if one is. */
   openTurn?: string;
@@ -192,13 +199,22 @@ export type Shown = "conversation" | "activity" | "all";
 /** The agents sessions are imported from, by their names in `imported`. */
 const AGENTS: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
 
-const ITEMS = new Set(["user_message", "question_answered", "session_update", "turn_started", "steered", "user_interrupt", "assistant_message", "tool_result", "turn_ended"]);
+const ITEMS = new Set(["queued_message", "queue_change", "queue_applied", "user_message", "question_answered", "session_update", "turn_started", "steered", "user_interrupt", "assistant_message", "tool_result", "turn_ended"]);
 
 /** The log's rows, in order, as a timeline, `shown` as much of it as the user wants. */
-export function timeline(rows: readonly EventRow[], shown: Shown = "activity", prior?: Meter): Timeline {
+export function timeline(rows: readonly EventRow[], shown: Shown = "activity", prior?: Meter, earlierQueue: readonly EventRow[] = []): Timeline {
   const meter = new Meter(prior);
   const items: Item[] = [];
   const users = new Map<string, { queued: boolean }>();
+  const queue = new Map<string, Queued>();
+  const changes = new Map<string, QueueChange>();
+  function take(input: string) {
+    const queued = queue.get(input);
+    if (queued) {
+      queue.delete(input);
+      items.push({ ...queued, queued: false });
+    } else taken(users, input);
+  }
   const tools = new Map<string, Extract<Item, { t: "tool" }>>();
   const filesSeen = new Map<string, () => string | undefined>();
   type Input = Extract<Item, { t: "request" | "question" }>;
@@ -212,17 +228,23 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity", p
   const note = (row: EventRow, tone: Tone, text: string, detail?: string) => {
     if (tone === "dim" && shown === "conversation") return;
     if (shown === "all") detail = [detail, raw(row)].filter(Boolean).join("\n\n");
-    items.push({ t: "note", key: row.id, kind: row.kind, tone, text, detail });
+    const markdown = shown !== "all" && tone === "dim" && (row.kind === "compacted" || row.kind === "titled");
+    items.push({ t: "note", key: row.id, kind: row.kind, tone, text, detail, ...(markdown && { markdown }) });
   };
 
-  for (const row of rows) {
-    if (shown === "all" && ITEMS.has(row.kind))
+  for (const row of earlierQueue.length ? [...earlierQueue, ...rows] : rows) {
+    const earlier = earlierQueue.length > 0 && (!rows.length || Number(row.offset) < Number(rows[0]!.offset));
+    if (!earlier && shown === "all" && ITEMS.has(row.kind))
       items.push({ t: "note", key: `${row.id}:event`, kind: row.kind, tone: "dim", text: `${row.kind} · ${subject(row.author)}`, detail: raw(row) });
     let e: Event;
     try {
       e = parse(row);
     } catch {
       note(row, "error", `unreadable ${row.kind} event`, row.data);
+      continue;
+    }
+    if (earlier && (e.kind === "turn_started" || e.kind === "steered")) {
+      queue.delete(e.data.input);
       continue;
     }
     meter.observe(e);
@@ -236,6 +258,21 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity", p
           byRequest.set(row.id, request);
         }
         if (shown === "all") note(row, "dim", "Input requested");
+        break;
+      }
+      case "queued_message":
+        queue.set(row.id, { t: "user", key: row.id, author: row.author, ts: row.ts, text: e.data.text,
+          attachments: e.data.attachments, queued: true });
+        break;
+      case "queue_change":
+        changes.set(row.id, e.data);
+        break;
+      case "queue_applied": {
+        const change = changes.get(e.data.change);
+        if (!change) break;
+        const message = queue.get(change.input);
+        if (message && change.action === "edit") message.text = change.text;
+        if (change.action === "cancel") queue.delete(change.input);
         break;
       }
       case "question_answered":
@@ -281,10 +318,10 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity", p
       case "turn_started":
         openTurn = row.id;
         compactingSince = undefined;
-        taken(users, e.data.input);
+        take(e.data.input);
         break;
       case "steered":
-        taken(users, e.data.input);
+        take(e.data.input);
         break;
       case "user_interrupt":
         break;
@@ -426,7 +463,7 @@ export function timeline(rows: readonly EventRow[], shown: Shown = "activity", p
         note(row, "dim", (e as { kind: string }).kind);
     }
   }
-  return { items, openTurn, meter, compactingSince: openTurn === undefined ? undefined : compactingSince };
+  return { items, queue: [...queue.values()], openTurn, meter, compactingSince: openTurn === undefined ? undefined : compactingSince };
 }
 
 /** What a starting session waits on before its turn: its machine (the player's VM, until it
