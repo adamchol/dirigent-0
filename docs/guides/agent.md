@@ -39,15 +39,15 @@ those use them well. File tools require absolute paths inside the workspace, scr
 
 | Tool | Does | Limits |
 |---|---|---|
-| **Bash** | Runs a command with `bash -c` in the workspace. | Default timeout 2 minutes, at most 10. Output (stdout and stderr together) over 30,000 characters keeps its first 20,000 and last 10,000. A nonzero exit is reported as an error with its code. |
-| **Read** | Reads numbered text or inspects a still image. | Text: 300 lines by default (`offset`, `limit` for more), lines cut at 2,000 characters, 50 KB per call, files up to 4 MiB (32 MiB in scratch). Images as below. |
+| **Bash** | Runs a command with `bash -c` in the workspace. | Default timeout 2 minutes, at most 10. Output (stdout and stderr together) over 10,000 characters keeps its first 4,000 and last 6,000. A nonzero exit is reported as an error with its code. |
+| **Read** | Reads numbered text or inspects a still image. | Text: 120 lines by default (`offset`, `limit` for more), lines cut at 2,000 characters, 16 KiB per call, files up to 4 MiB (32 MiB in scratch). Images as below. |
 | **ViewImage** | Inspect a local image (`file_path`) or reopen a session image (`attachment_id`). | Still PNG, JPEG or WebP up to 10 MiB and 32 megapixels. |
 | **ListAttachments** | Look up IDs from session history, including compacted turns. | 40 per page, newest first. |
 | **ShareFile** | Deliver files in chat, each by absolute path or attachment ID, with optional captions. | Up to eight files, 100 MiB each. Only supported images preview inline. |
 | **Write** | Writes a whole file, making parent directories. | An existing file must have been read first, and not changed since. |
 | **Edit** | Replaces an exact string in a file (or every occurrence, with `replace_all`). | The file must have been read and not changed since; the string must occur exactly once otherwise. |
 | **Glob** | Finds files by pattern, newest first. | Respects `.gitignore`, skips hidden files; at most 100 results. |
-| **Grep** | Searches file contents (ripgrep's engine): files with matches, matching lines with context, or counts. | Respects `.gitignore`; 250 results by default (`head_limit`); lines over 500 characters cut, output capped at 16 KiB. |
+| **Grep** | Searches file contents (ripgrep's engine): files with matches, matching lines with context, or counts. | Respects `.gitignore`; 60 results by default (`head_limit`); lines over 500 characters cut, output capped at 16 KiB. |
 | **WebFetch** | GET a public HTTP(S) URL. Prefers native Markdown, converts HTML, leaves other text unformatted. | 30 seconds, five redirects, 10 MiB decoded. Returns up to 8,000 characters, including an outline for long documents. The full document stays in scratch. |
 | **WebSearch** (optional) | Sends a public query and optional domain filters to Brave through control. | 1–10 results (default 5), with title, URL and snippet. [Configuration](../operating/configuration.md#search). |
 
@@ -118,6 +118,7 @@ A turn runs model calls and tool calls until the model answers without tools. Wh
 
 Long sessions are compacted before they overflow the model's context window:
 
+- **Low cache reuse**: ChatGPT Auto can compact earlier when three consecutive prompts each have at least 64,000 input tokens and fewer than 25% reported cache reads, with at least 24,000 estimated tokens to replace. This trades an extra summary call for less repeated input. A fixed session budget disables the early trigger.
 - **When**: before a model call whose estimated context reaches 90% of the [working window](sessions.md#model-provider-and-thinking), or right after the provider says the prompt is too long. At most once between two replies. The estimate uses the last measured prompt (including cached tokens) and output, plus new messages and tool results, not the cumulative input across calls.
 - **What's kept**: the most recent part of the conversation, about a tenth of the window (at most
   20,000 tokens), verbatim; never a tool call without its result.

@@ -151,7 +151,7 @@ export function ModelPicker(props: {
             ))}
           </SelectContent>
         </Select>
-        <FieldDescription>Auto uses the largest advertised window. Compaction reserves room for input limits. A lower cap can reduce cost.</FieldDescription>
+        <FieldDescription>Auto uses the largest advertised window, but compacts earlier on ChatGPT after repeated low cache reuse. Set a budget for a fixed threshold.</FieldDescription>
       </Field>
     </>
   );
