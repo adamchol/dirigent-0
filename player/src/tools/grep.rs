@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::{opt_bool, opt_str, opt_u64, req_str, Tool, ToolCtx, ToolOutput};
 use crate::provider::ToolSpec;
 
-pub const DEFAULT_HEAD_LIMIT: usize = 250;
+pub const DEFAULT_HEAD_LIMIT: usize = 60;
 pub const MAX_LINE_CHARS: usize = 500;
 
 pub struct Grep;
@@ -43,7 +43,7 @@ impl Tool for Grep {
                     "-A": { "type": "number", "description": "Lines to show after each match (content mode)" },
                     "-B": { "type": "number", "description": "Lines to show before each match (content mode)" },
                     "-C": { "type": "number", "description": "Lines to show before and after each match (content mode)" },
-                    "head_limit": { "type": "number", "description": "Limit output to first N lines/entries (default 250)" },
+                    "head_limit": { "type": "number", "description": "Limit output to first N lines/entries (default 60)" },
                     "multiline": { "type": "boolean", "description": "Enable multiline mode where . matches newlines and patterns can span lines (default false)" }
                 },
                 "required": ["pattern"],
@@ -78,8 +78,12 @@ impl Tool for Grep {
             other => return ToolOutput::error(format!("Unknown output_mode: {other}")),
         };
         let opts = Options {
-            glob: opt_str(&input, "glob").map(String::from),
-            file_type: opt_str(&input, "type").map(String::from),
+            glob: opt_str(&input, "glob")
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            file_type: opt_str(&input, "type")
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             case_insensitive: opt_bool(&input, "-i").unwrap_or(false),
             line_numbers: opt_bool(&input, "-n").unwrap_or(true),
             before: opt_u64(&input, "-B")
@@ -152,11 +156,16 @@ fn search(root: &Path, pattern: &str, mode: Mode, opts: &Options) -> Result<Tool
         .map_err(|e| format!("Invalid regex: {e}"))?;
 
     let mut globs = globset::GlobSetBuilder::new();
-    let mut has_filter = false;
-    if let Some(g) = &opts.glob {
-        globs.add(globset::Glob::new(g).map_err(|e| format!("Invalid glob: {e}"))?);
-        has_filter = true;
-    }
+    // A type must narrow a glob, never widen a single-file query to the whole repo.
+    let glob = opts
+        .glob
+        .as_deref()
+        .map(|g| {
+            globset::Glob::new(g)
+                .map(|g| g.compile_matcher())
+                .map_err(|e| format!("Invalid glob: {e}"))
+        })
+        .transpose()?;
     if let Some(t) = &opts.file_type {
         let Some(patterns) = type_globs(t) else {
             return Err(format!("Unknown file type: {t}"));
@@ -164,7 +173,6 @@ fn search(root: &Path, pattern: &str, mode: Mode, opts: &Options) -> Result<Tool
         for p in patterns {
             globs.add(globset::Glob::new(p).expect("static glob"));
         }
-        has_filter = true;
     }
     let globs = globs.build().map_err(|e| e.to_string())?;
 
@@ -193,16 +201,19 @@ fn search(root: &Path, pattern: &str, mode: Mode, opts: &Options) -> Result<Tool
             continue;
         }
         let path = entry.path();
-        if has_filter {
+        if glob.is_some() || opts.file_type.is_some() {
             let name = path.file_name().map(Path::new).unwrap_or(path);
             let rel = path.strip_prefix(root).unwrap_or(path);
-            if !globs.is_match(name) && !globs.is_match(rel) {
+            if glob
+                .as_ref()
+                .is_some_and(|g| !g.is_match(name) && !g.is_match(rel))
+                || (opts.file_type.is_some() && !globs.is_match(name))
+            {
                 continue;
             }
         }
         let mut sink = Collector {
             mode,
-            path: path.to_path_buf(),
             line_numbers: opts.line_numbers,
             budget: opts.head_limit.saturating_sub(total_lines),
             ..Default::default()
@@ -262,6 +273,7 @@ fn search(root: &Path, pattern: &str, mode: Mode, opts: &Options) -> Result<Tool
                 if i > 0 && (opts.before > 0 || opts.after > 0) {
                     out.push("--".into());
                 }
+                out.push(format!("{}:", f.1.display()));
                 out.extend(f.2.lines.iter().cloned());
             }
             (out.join("\n"), truncated)
@@ -296,7 +308,6 @@ struct FileResult {
 #[derive(Default)]
 struct Collector {
     mode: Mode,
-    path: PathBuf,
     line_numbers: bool,
     budget: usize,
     matches: usize,
@@ -317,9 +328,10 @@ impl Collector {
         } else {
             text.to_string()
         };
+        // Print the absolute path once per file, not once per match or context line.
         let prefix = match (self.line_numbers, line_number) {
-            (true, Some(n)) => format!("{}{sep}{n}{sep}", self.path.display()),
-            _ => format!("{}{sep}", self.path.display()),
+            (true, Some(n)) => format!("{n}{sep}"),
+            _ => sep.to_string(),
         };
         self.lines.push(format!("{prefix}{text}"));
         true
@@ -403,6 +415,12 @@ mod tests {
         assert_eq!(out.content, ctx.workdir.join("src/a.rs").to_str().unwrap());
         let out = grep(&ctx, json!({ "pattern": "error", "glob": "*.py" })).await;
         assert_eq!(out.content, ctx.workdir.join("src/b.py").to_str().unwrap());
+        let out = grep(
+            &ctx,
+            json!({ "pattern": "error", "glob": "*.py", "type": "rust" }),
+        )
+        .await;
+        assert_eq!(out.content, "No matches found");
         let out = grep(&ctx, json!({ "pattern": "nothing_here" })).await;
         assert_eq!(out.content, "No matches found");
     }
@@ -418,7 +436,7 @@ mod tests {
         .await;
         assert_eq!(
             out.content,
-            format!("{a}:2:let Error = 1;\n{a}:3:// error here", a = a.display())
+            format!("{}:\n2:let Error = 1;\n3:// error here", a.display())
         );
         let out = grep(
             &ctx,
@@ -427,10 +445,7 @@ mod tests {
         .await;
         assert_eq!(
             out.content,
-            format!(
-                "{a}-1-fn main() {{}}\n{a}:2:let Error = 1;",
-                a = a.display()
-            )
+            format!("{}:\n1-fn main() {{}}\n2:let Error = 1;", a.display())
         );
         let out = grep(
             &ctx,
@@ -443,7 +458,7 @@ mod tests {
             json!({ "pattern": "error", "output_mode": "content", "-i": true, "head_limit": 1 }),
         )
         .await;
-        assert_eq!(out.content.lines().count(), 2);
+        assert_eq!(out.content.lines().count(), 3); // file, match, truncation notice
         assert!(out.content.contains("[Output truncated to 1 entries."));
         let out = grep(&ctx, json!({ "pattern": "(" })).await;
         assert!(out.is_error && out.content.starts_with("Invalid regex"));

@@ -2,12 +2,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::{format_lines, opt_bool, req_str, Tool, ToolCtx, ToolOutput};
+use super::{opt_bool, req_str, Tool, ToolCtx, ToolOutput};
 use crate::provider::ToolSpec;
 
 pub const ERR_NOT_FOUND: &str = "String to replace not found in file.";
 pub const ERR_SAME: &str = "No changes to make: old_string and new_string are exactly the same.";
-const SNIPPET_CONTEXT: usize = 4;
 
 pub struct Edit;
 
@@ -82,34 +81,13 @@ impl Tool for Edit {
         ctx.record_read(&path);
 
         let replacements = if replace_all { count } else { 1 };
-        // The replacement itself is already in the tool call. Don't echo a large
-        // insertion or an entire minified line back into the context.
-        let snippet = snippet_around(&updated, first, new.len());
-        if snippet.len() > 2048 {
-            return ToolOutput::ok(format!(
-                "Updated {} ({replacements} replacements). Use Read for the surrounding lines.",
-                path.display()
-            ))
-            .with_meta(json!({ "replacements": replacements }));
-        }
+        // The call already carries the replacement and the UI derives its diff from it.
+        let line = 1 + updated[..first].bytes().filter(|&b| b == b'\n').count();
         ToolOutput::ok(format!(
-            "The file {} has been updated successfully. Here's the result of running `cat -n` on a snippet of the edited file:\n{}",
-            path.display(),
-            snippet
+            "Updated {replacements} match(es), first at line {line}."
         ))
         .with_meta(json!({ "replacements": replacements }))
     }
-}
-
-/// `cat -n` of the lines touched by the change at byte `start..start+len`,
-/// plus a few lines of context on each side.
-fn snippet_around(text: &str, start: usize, len: usize) -> String {
-    let first_line = text[..start].matches('\n').count();
-    let last_line = text[..(start + len).min(text.len())].matches('\n').count();
-    let lines: Vec<&str> = text.lines().collect();
-    let from = first_line.saturating_sub(SNIPPET_CONTEXT);
-    let to = (last_line + SNIPPET_CONTEXT + 1).min(lines.len());
-    format_lines(lines[from..to].iter().copied(), from + 1)
 }
 
 #[cfg(test)]
@@ -138,7 +116,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaces_unique_match_and_returns_snippet() {
+    async fn replaces_unique_match_and_reports_location_without_echoing_code() {
         let (_d, ctx) = ctx();
         let content: String = (1..=12).map(|i| format!("line {i}\n")).collect();
         let p = write(&ctx, "f.txt", &content);
@@ -152,10 +130,7 @@ mod tests {
         assert!(std::fs::read_to_string(&p)
             .unwrap()
             .contains("LINE SEVEN\n"));
-        assert!(out.content.contains("     7\tLINE SEVEN\n"));
-        assert!(out.content.contains("     3\tline 3\n"));
-        assert!(out.content.contains("    11\tline 11\n"));
-        assert!(!out.content.contains("line 12"));
+        assert_eq!(out.content, "Updated 1 match(es), first at line 7.");
         assert_eq!(out.meta["replacements"], 1);
         // Our own write refreshed the read record.
         assert!(ctx.check_modifiable(&p).is_ok());
