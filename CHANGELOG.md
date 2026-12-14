@@ -2,6 +2,16 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.25 (2026-12-14)
+
+### Changed
+- ChatGPT requests send stable session and thread headers alongside the prompt cache key. The usage panel shows the percentage of input served from reported cache reads.
+- ChatGPT Auto can compact early after three large prompts with low cache reuse. Set a fixed context budget to opt out.
+- Read, Bash and Grep return shorter results. Edit reports the first affected line instead of repeating code. Compaction asks for a shorter handoff.
+
+### Fixed
+- Grep applies the file type and glob together instead of returning files matching either filter.
+
 ## 0.1.24 (2026-12-14)
 
 ### Added
