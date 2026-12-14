@@ -33,7 +33,7 @@ function Preview({ file, remove, disabled }: { file: File; remove: () => void; d
     setUrl(src);
     return () => URL.revokeObjectURL(src);
   }, [file]);
-  return <div className="relative shrink-0">
+  return <div className="relative shrink-0 motion-safe:animate-in motion-safe:fade-in motion-safe:zoom-in-95 motion-safe:slide-in-from-bottom-1 motion-safe:duration-150 motion-safe:ease-out">
     <img className="size-16 rounded border object-contain" src={url} alt={file.name} title={file.name} />
     <button className="absolute top-0 right-0 rounded-full bg-panel p-1" type="button" disabled={disabled} onClick={remove} aria-label={`Remove ${file.name}`}><XIcon className="size-4" /></button>
   </div>;

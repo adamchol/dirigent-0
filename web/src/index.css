@@ -195,7 +195,12 @@
   overflow-wrap: anywhere;
   scrollbar-width: none;
 }
+textarea.draft-text::selection {
+  background-color: color-mix(in srgb, var(--primary) 30%, transparent);
+  color: transparent;
+}
 @media (forced-colors: active) {
+  textarea.draft-text::selection { background-color: Highlight; color: HighlightText; }
   div.draft-text { visibility: hidden; }
   textarea.draft-text { color: CanvasText; }
 }
