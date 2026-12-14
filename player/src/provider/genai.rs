@@ -114,7 +114,11 @@ impl GenaiProvider {
         let openai = self.plan.is_some();
         let (chat_req, mut opts) = to_chat_request(req, openai);
         if let Some(key) = &self.cache_key {
-            opts = opts.with_prompt_cache_key(key.clone());
+            // ChatGPT uses the Responses session-id header for cache affinity,
+            // independently of the JSON prompt_cache_key. One thread per session.
+            opts = opts
+                .with_prompt_cache_key(key.clone())
+                .with_extra_headers([("session-id", key.clone()), ("thread-id", key.clone())]);
         }
         // the Responses adapter, whatever the model's name
         let model = match openai {
@@ -1416,6 +1420,11 @@ mod tests {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .map(String::from);
+                    // Check the actual wire on every request, including refresh retries.
+                    let key = body["prompt_cache_key"].as_str().expect("plan cache key");
+                    for name in ["session-id", "thread-id"] {
+                        assert_eq!(headers.get(name).and_then(|v| v.to_str().ok()), Some(key));
+                    }
                     kept.lock().unwrap().push((bearer.clone(), body.0.clone()));
                     if bearer.as_deref() != Some(accepts) {
                         return (StatusCode::UNAUTHORIZED, r#"{"detail":"no"}"#).into_response();
@@ -1503,7 +1512,7 @@ mod tests {
             json!({ "type": "response.completed", "response": {
                 "id": "r", "model": "gpt-test", "status": "completed", "output": [a, b],
                 "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
-                    "input_tokens_details": { "cached_tokens": 0 },
+                    "input_tokens_details": { "cached_tokens": 6, "cache_write_tokens": 2 },
                     "output_tokens_details": { "reasoning_tokens": 0 } } } }),
         ]
     }
@@ -1516,6 +1525,14 @@ mod tests {
         let mut req = plan_request();
         req.messages = vec![Message::user(PARALLEL)];
         let done = complete(&p, &req).await.unwrap();
+        assert_eq!(
+            (
+                done.usage.input,
+                done.usage.cache_read,
+                done.usage.cache_write
+            ),
+            (2, 6, 2)
+        );
         assert_eq!(done.stop_reason, StopReason::ToolUse);
         assert_eq!(
             done.message.content,
@@ -1700,6 +1717,11 @@ mod tests {
             .extend([done.message.clone(), Message::user("and then?")]);
         complete(&p, &next).await.unwrap();
         let (_, body) = api.requests.lock().unwrap().last().unwrap().clone();
+        // The serialized prefix must remain eligible for reuse after appending a reply.
+        for field in ["instructions", "tools", "prompt_cache_key", "model"] {
+            assert_eq!(body[field], requests[1].1[field]);
+        }
+        assert!(body["input"].as_array().unwrap().starts_with(input));
         let reasoning: Vec<_> = body["input"]
             .as_array()
             .unwrap()
