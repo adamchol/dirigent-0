@@ -13,8 +13,8 @@ use crate::provider::ToolSpec;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
-pub const MAX_OUTPUT_CHARS: usize = 30_000;
-pub const HEAD_CHARS: usize = 20_000;
+pub const MAX_OUTPUT_CHARS: usize = 10_000;
+pub const HEAD_CHARS: usize = 4_000;
 /// How long the output may take to end once the command has, or has been cut.
 const DRAIN: Duration = Duration::from_secs(2);
 
@@ -74,7 +74,7 @@ impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "Bash".into(),
-            description: "Executes a bash command in the working directory and returns its combined stdout and stderr. Each call runs in a fresh shell: the working directory and environment reset between calls, so chain dependent commands with && in one call. Use absolute paths and quote paths containing spaces. Default timeout is 120000 ms; the maximum is 600000 ms. Output longer than 30000 characters is truncated in the middle. Do not use this tool for reading or searching files: use Read, Glob and Grep instead. Never run destructive commands (git reset --hard, rm -rf on project paths, force pushes) unless explicitly asked.".into(),
+            description: "Executes a bash command in the working directory and returns its combined stdout and stderr. Each call runs in a fresh shell: the working directory and environment reset between calls, so chain dependent commands with && in one call. Use absolute paths and quote paths containing spaces. Default timeout is 120000 ms; the maximum is 600000 ms. Over 10000 characters only the first 4000 and last 6000 are shown. Redirect verbose logs to scratch. Do not use this tool for reading or searching files: use Read, Glob and Grep instead. Never run destructive commands (git reset --hard, rm -rf on project paths, force pushes) unless explicitly asked.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

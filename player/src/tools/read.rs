@@ -5,10 +5,10 @@ use tokio_util::sync::CancellationToken;
 use super::{floor_char_boundary, format_lines, opt_u64, req_str, Tool, ToolCtx, ToolOutput};
 use crate::provider::ToolSpec;
 
-pub const DEFAULT_LIMIT: usize = 300;
+pub const DEFAULT_LIMIT: usize = 120;
 pub const MAX_LINE_CHARS: usize = 2000;
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub struct Read;
 
@@ -17,13 +17,13 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "Read".into(),
-            description: "Reads a file from the local filesystem. The file_path parameter must be an absolute path. By default it reads up to 300 lines. Use offset and limit to read just the relevant section of long files. Lines longer than 2000 characters are truncated, and output stops at 50KB; the result then says which offset to continue from. Results are returned in cat -n format, with line numbers starting at 1. You must read a file before editing or overwriting it. Still PNG, JPEG and WebP files return visual content. Other binary files and directories fail. Always prefer this tool over cat, head, tail or sed via Bash.".into(),
+            description: "Read before editing or overwriting. Returns numbered lines (1-based); use offset and limit for focused ranges. Lines clipped at 2000 characters, 16 KiB per page with continuation offset. PNG, JPEG and WebP return images; other binaries and directories fail.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "file_path": { "type": "string", "description": "The absolute path to the file to read" },
                     "offset": { "type": "number", "description": "The first line to read (1-based)" },
-                    "limit": { "type": "number", "description": "The number of lines to read (default 300)" }
+                    "limit": { "type": "number", "description": "Lines to read (default 120)" }
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
@@ -172,12 +172,12 @@ mod tests {
         let out = read(&ctx, json!({ "file_path": p })).await;
         assert!(!out.is_error);
         assert!(out.content.len() <= MAX_OUTPUT_BYTES + 100);
-        // 33 lines of 1508 bytes fit in 50KB.
+        // Ten lines of 1508 bytes fit in 16 KiB.
         assert!(out
             .content
-            .ends_with("\n[Showing lines 1-33 of 100. Use offset=34 to continue.]"));
-        assert!(out.content.contains("    33\t") && !out.content.contains("    34\t"));
-        assert_eq!(out.meta["to"], 33);
+            .ends_with("\n[Showing lines 1-10 of 100. Use offset=11 to continue.]"));
+        assert!(out.content.contains("    10\t") && !out.content.contains("    11\t"));
+        assert_eq!(out.meta["to"], 10);
     }
 
     #[tokio::test]
