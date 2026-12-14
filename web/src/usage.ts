@@ -23,7 +23,11 @@ const prices = new Map<string, Rates>([
   ["gpt-6-luna", [0.1, 0.5, 0.01, 0.125]],
 ]);
 
-export type CallInfo = { model: string; context_window: number; compact_at?: number };
+export type CallInfo = {
+  model: string; context_window: number; compact_at?: number;
+  window_source?: "provider" | "override" | "fallback" | "mock";
+  uncapped_window?: number;
+};
 export const prompt = (u: Usage) => u.input + u.cache_read + u.cache_write;
 
 // Price each request before summing: repeated prefixes and long-context tiers
@@ -61,6 +65,8 @@ export interface Context {
   used: number;
   window?: number;
   compactAt?: number;
+  source?: CallInfo["window_source"];
+  uncapped?: number;
   assumed: boolean;
 }
 
@@ -110,6 +116,7 @@ export class Meter {
           const window = call?.context_window ?? (this.settings && (this.settings.provider === "chatgpt" ? 272_000 : 200_000));
           this.context = {
             model, used, window, assumed: !call,
+            source: call?.window_source, uncapped: call?.uncapped_window,
             compactAt: call?.compact_at ?? (window && Math.floor(window / 100) * 85),
           };
         }

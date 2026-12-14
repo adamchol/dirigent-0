@@ -384,6 +384,7 @@ mod e2e {
                 settings,
                 provider: mock.clone(),
                 context_window: 1_000_000,
+                window_source: dirigent_protocol::WindowSource::Mock,
                 title_model: "mock".into(),
                 title_effort: None,
             })))

@@ -31,15 +31,18 @@ another spec it's refused (`409`). The caller becomes the owner.
   GPT's Astra and Sol, GPT-6.2 Astra among them) run "none" at their lowest effort instead.
 
 The **Context budget** in the model picker defaults to the model's window. On attach or a model
-switch, the player checks Anthropic's model metadata or the linked ChatGPT plan's catalog. If the
-lookup fails, it uses known model sizes (for example 1M on Sonnet 5 and 400k on GPT-5.5) and
+switch, the player checks Anthropic's model metadata or the linked ChatGPT plan's catalog. Auto
+prefers the plan's maximum window over its default. If discovery fails, the usage panel marks the
+fallback: the player uses known sizes (1M on Sonnet 5, 1.05M on GPT-6.3 Astra, 400k on GPT-5.5) and
 falls back to 200k on unknown Claude models or 272k on unknown plan models. An operator can
 replace discovery with `DIRIGENT_CONTEXT_WINDOW` on the player.
 
 Set a lower budget to reduce the cost of long sessions. The session's `context_limit` in tokens
 (minimum 32,000; omit or set to null for Auto) can lower but never raise the player's window.
 [Compaction](agent.md#compaction) starts at 90%: 900k on a 1M window, or 360k with a 400k cap.
-The usage panel shows the window and trigger of the last measured reply, not the next request.
+For GPT-6.3 Astra, the [922k input limit](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+limits the trigger to 829,800 even with a 1.05M total window. The usage panel shows the window,
+source, any binding session cap and trigger of the last measured reply, not the next request.
 
 ### Switching model, provider or thinking
 

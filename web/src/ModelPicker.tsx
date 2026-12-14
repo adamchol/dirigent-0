@@ -142,16 +142,16 @@ export function ModelPicker(props: {
         <Select value={String(value.context_limit ?? "auto")}
           onValueChange={(v) => v && onChange({ ...value, context_limit: v === "auto" ? undefined : Number(v) })}>
           <SelectTrigger id="model-context" className="w-full">
-            <SelectValue>{value.context_limit ? `Up to ${value.context_limit.toLocaleString()} tokens` : "Auto · model window"}</SelectValue>
+            <SelectValue>{value.context_limit ? `Up to ${value.context_limit.toLocaleString()} tokens` : "Auto · full window"}</SelectValue>
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="auto">Auto · model window</SelectItem>
+            <SelectItem value="auto">Auto · full window</SelectItem>
             {[100_000, 200_000, 272_000, 400_000, 600_000].map(n => (
               <SelectItem key={n} value={String(n)}>Up to {n.toLocaleString()} tokens</SelectItem>
             ))}
           </SelectContent>
         </Select>
-        <FieldDescription>Compacts at 90% of the available window. A lower cap can reduce cost.</FieldDescription>
+        <FieldDescription>Auto uses the largest advertised window. Compaction reserves room for input limits. A lower cap can reduce cost.</FieldDescription>
       </Field>
     </>
   );

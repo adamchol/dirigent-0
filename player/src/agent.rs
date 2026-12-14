@@ -35,6 +35,7 @@ pub struct Model {
     pub provider: Arc<dyn Provider>,
     /// The model's context window, in tokens.
     pub context_window: u64,
+    pub window_source: dirigent_protocol::WindowSource,
     /// What names the session (see [`title`]): a small model, made to think little.
     pub title_model: String,
     pub title_effort: Option<Effort>,
@@ -55,6 +56,8 @@ impl Model {
         dirigent_protocol::CallInfo {
             model: self.settings.model.clone(),
             context_window: self.budget(),
+            window_source: Some(self.window_source),
+            uncapped_window: (self.budget() < self.context_window).then_some(self.context_window),
             compact_at: Some(self.trigger()),
         }
     }
@@ -69,7 +72,7 @@ impl Model {
 
     /// Leave room for the reply, tool results and estimation error.
     fn trigger(&self) -> u64 {
-        self.budget() * 9 / 10
+        crate::context::prompt_budget(&self.settings, self.budget()) * 9 / 10
     }
 
     /// The tokens a compaction keeps as they are.
@@ -1319,6 +1322,7 @@ mod tests {
                     anyhow::bail!("no such model");
                 }
                 Ok(Model {
+                    window_source: dirigent_protocol::WindowSource::Mock,
                     context_window: if settings.model == "small" {
                         SMALL
                     } else {
@@ -2656,6 +2660,7 @@ mod tests {
             settings: mock_settings(),
             provider: Arc::new(MockProvider::default()),
             context_window: 1_000_000,
+            window_source: dirigent_protocol::WindowSource::Provider,
             title_model: "mock".into(),
             title_effort: None,
         };
@@ -2667,6 +2672,18 @@ mod tests {
         model.context_window = 128_000;
         assert_eq!(model.trigger(), 115_200);
         assert_eq!(model.keep(), 12_800);
+        assert_eq!(model.call_info().uncapped_window, None);
+        model.settings.provider = dirigent_protocol::control::Provider::Chatgpt;
+        model.settings.model = "gpt-6.3-astra".into();
+        model.context_window = 1_050_000;
+        assert_eq!(model.call_info().uncapped_window, Some(1_050_000));
+        assert_eq!(model.trigger(), 360_000);
+        model.settings.context_limit = None;
+        assert_eq!(model.trigger(), 829_800);
+        assert_eq!(
+            model.call_info().window_source,
+            Some(dirigent_protocol::WindowSource::Provider)
+        );
     }
 
     /// Compacts at 9k tokens and keeps 1k; the window of the model `small` too.

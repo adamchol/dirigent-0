@@ -34,6 +34,17 @@ test("session includes earlier pages and summary calls, never their contexts; pe
   expect(prior.session.calls).toBe(2);
 });
 
+test("the last reply keeps its window source and any binding cap", () => {
+  const meter = new Meter();
+  const data = { usage, content: [], stop_reason: {reason: "end_turn"} };
+  const model = "gpt-6.3-astra";
+  meter.observe({kind: "assistant_message", data: { ...data, call: { model, context_window: 400000, compact_at: 360000, window_source: "provider", uncapped_window: 1050000 } }});
+  expect(meter.context).toMatchObject({ window: 400000, source: "provider", uncapped: 1050000 });
+  meter.observe({kind: "assistant_message", data: { ...data, call: { model, context_window: 1050000, compact_at: 829800, window_source: "fallback" } }});
+  expect(meter.context).toMatchObject({ window: 1050000, source: "fallback", compactAt: 829800 });
+  expect(meter.context?.uncapped).toBeUndefined();
+});
+
 test("imported calls contribute usage but don't measure the new prompt", () => {
   const meter = priorMeter([
     { kind: "assistant_message", data: JSON.stringify({ usage }) },

@@ -74,6 +74,10 @@ export function UsagePanel({ meter, running, open, onOpenChange, pending }: Pane
             {c.window && c.compactAt && <span className="absolute inset-y-0 w-px bg-foreground/80" style={{ left: `${100 * c.compactAt / c.window}%` }} />}
           </div>}
           <p>{number(c.used)}{c.window ? ` / ${number(c.window)}` : ""} tokens{c.model && ` · ${c.model}`}</p>
+          {c.source && <p className="text-muted-foreground">
+            {c.uncapped && `Session cap · ${number(c.uncapped)} before cap · `}
+            {c.source === "fallback" ? "Fallback · provider window unavailable" : c.source === "override" ? "Operator override" : c.source === "mock" ? "Mock" : "Provider"}
+          </p>}
           <p>Last prompt + output, before new tool results. {c.window && c.compactAt && `Auto-compaction at ${number(c.compactAt)} tokens (${Math.round(100 * c.compactAt / c.window)}%${c.assumed ? ", legacy default" : ""}).`}</p>
         </div> : <p className="text-subtle">Waiting for a measured reply{session.compactions ? " after compaction" : ""}.</p>}
         <div className="space-y-2 border-t pt-3">

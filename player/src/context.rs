@@ -1,6 +1,7 @@
 //! Resolve the working window on attach and model switches, never on every tool call.
 use crate::session::control::{AnthropicKey, PlanTokens};
 use dirigent_protocol::control::{Provider, Settings};
+use dirigent_protocol::WindowSource;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -9,9 +10,9 @@ pub async fn window(
     settings: &Settings,
     key: &AnthropicKey,
     plan: &PlanTokens,
-) -> u64 {
+) -> (u64, WindowSource) {
     if let Some(window) = cli.context_window {
-        return window;
+        return (window, WindowSource::Override);
     }
     let (provider, model) = (settings.provider, settings.model.as_str());
     if !cli.mock {
@@ -28,11 +29,13 @@ pub async fn window(
             discover(base, provider, model, credential).await
         };
         if let Ok(Some(tokens)) = tokio::time::timeout(Duration::from_secs(2), lookup).await {
-            return tokens;
+            return (tokens, WindowSource::Provider);
         }
-        tracing::debug!(model, "model window unavailable, using fallback");
+        let tokens = fallback(provider, model);
+        tracing::warn!(model, tokens, "model window unavailable, using fallback");
+        return (tokens, WindowSource::Fallback);
     }
-    fallback(provider, model)
+    (fallback(provider, model), WindowSource::Mock)
 }
 
 // A plan's catalog, not the public API model card, describes its supported windows.
@@ -66,19 +69,30 @@ async fn discover(base: &str, provider: Provider, model: &str, credential: Strin
                 .as_array()?
                 .iter()
                 .find(|m| m["slug"] == model)?;
-            // As in Codex, prefer the account's default over a separate opt-in maximum.
-            let max = tokens(&entry["max_context_window"]);
-            let window = tokens(&entry["context_window"]).or(max)?;
-            Some(max.map_or(window, |n| window.min(n)))
+            // The account's maximum takes precedence even if smaller than the default.
+            tokens(&entry["max_context_window"]).or_else(|| tokens(&entry["context_window"]))
         }
     }
 }
 
-fn fallback(provider: Provider, model: &str) -> u64 {
-    let id = model
+fn base_model(model: &str) -> &str {
+    model
         .rsplit_once('-')
         .filter(|(_, s)| s.len() == 8 && s.bytes().all(|c| c.is_ascii_digit()))
-        .map_or(model, |(id, _)| id);
+        .map_or(model, |(id, _)| id)
+}
+
+// Astra's total includes 128k reserved for output, not usable prompt space.
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
+pub fn prompt_budget(settings: &Settings, window: u64) -> u64 {
+    match (settings.provider, base_model(&settings.model)) {
+        (Provider::Chatgpt, "gpt-6.3-astra") => window.min(922_000),
+        _ => window,
+    }
+}
+
+fn fallback(provider: Provider, model: &str) -> u64 {
+    let id = base_model(model);
     match provider {
         Provider::Anthropic => match id {
             "claude-sonnet-4-6" | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-haiku-5-5"
@@ -89,6 +103,7 @@ fn fallback(provider: Provider, model: &str) -> u64 {
             _ => 200_000,
         },
         Provider::Chatgpt => match id {
+            "gpt-6.3-astra" => 1_050_000,
             "gpt-5.5" => 400_000,
             _ => 272_000,
         },
@@ -114,6 +129,7 @@ mod tests {
             200_000
         );
         assert_eq!(fallback(Provider::Chatgpt, "gpt-5.5"), 400_000);
+        assert_eq!(fallback(Provider::Chatgpt, "gpt-6.3-astra"), 1_050_000);
         assert_eq!(fallback(Provider::Chatgpt, "unknown"), 272_000);
     }
 
@@ -124,7 +140,8 @@ mod tests {
                 "/v1/models",
                 get(|| async {
                     Json(json!({"models":[
-                        {"slug":"a", "context_window":128000, "max_context_window":1000000},
+                        {"slug":"gpt-6.3-astra", "context_window":272000, "max_context_window":1050000},
+                        {"slug":"a", "context_window":128000, "max_context_window":0},
                         {"slug":"b", "max_context_window":512000},
                         {"slug":"c", "context_window":0},
                         {"slug":"d", "context_window":400000, "max_context_window":200000}
@@ -139,6 +156,7 @@ mod tests {
         let base = format!("http://{}/v1/", tcp.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(tcp, app).await });
         for (model, expected) in [
+            ("gpt-6.3-astra", Some(1050000)),
             ("a", Some(128000)),
             ("b", Some(512000)),
             ("c", None),

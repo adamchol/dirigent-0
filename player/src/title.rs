@@ -119,6 +119,7 @@ mod tests {
             settings: dirigent_protocol::control::SessionSpec::default().settings(),
             provider: std::sync::Arc::new(crate::provider::mock::MockProvider::default()),
             context_window: 1000,
+            window_source: dirigent_protocol::WindowSource::Mock,
             title_model: "small".into(),
             title_effort: None,
         };
