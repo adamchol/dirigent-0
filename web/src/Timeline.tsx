@@ -2,7 +2,7 @@
 // text as Markdown, its thinking and tool calls as a trace, turns and the player's doings as
 // markers. Entries arriving after the first render come in with a short animation.
 
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { changes, summarize, type Step, type ToolStep } from "./changes.ts";
 import {
@@ -238,8 +238,8 @@ function Entry(props: {
       const sending = props.sending.has(b.key);
       return (
         <Message>
-          <MessageContent className="gap-1">
-            <MessageHeader className="gap-1 px-0 font-normal text-dim md:absolute md:top-0 md:right-full md:mr-6 md:w-24 md:flex-col md:items-end md:gap-0 md:text-right">
+          <MessageContent className="ml-auto w-fit max-w-[94%] gap-1.5 rounded-2xl rounded-br-md border border-primary/15 bg-primary/10 px-4 py-3 md:max-w-[85%]">
+            <MessageHeader className="gap-1.5 px-0 font-normal text-dim">
               <span className="text-sm text-subtle">{b.via ? (
                 <span>
                   Dirigent{" "}
@@ -254,7 +254,7 @@ function Entry(props: {
               ) : (
                 b.author.replace(/^user:/, "")
               )}</span>
-              <span className="md:hidden">·</span>
+              <span>·</span>
               {sending ? (
                 <span className="flex items-center gap-1">
                   <Spinner className="size-3" /> Sending
@@ -268,7 +268,7 @@ function Entry(props: {
               )}
             </MessageHeader>
             <Gallery files={b.attachments} />
-            {b.text && <div className="min-w-0 border-l-2 border-primary/50 pl-4 wrap-anywhere text-strong [&_p]:whitespace-pre-wrap"><Markdown text={b.text} /></div>}
+            {b.text && <div className="min-w-0 wrap-anywhere text-strong [&_p]:whitespace-pre-wrap"><Markdown text={b.text} /></div>}
           </MessageContent>
         </Message>
       );
@@ -317,14 +317,30 @@ function Entry(props: {
     case "request":
       return <SecretRequest request={b} answer={props.answer} />;
     case "note":
-      return <Note kind={b.kind} tone={b.tone} text={b.text} detail={b.detail} />;
+      return <Note kind={b.kind} tone={b.tone} text={b.text} detail={b.detail} markdown={b.markdown} />;
   }
 }
 
 // Keep the full history behind one disclosure, but never bury work that's still running.
-const Activity = memo(function Activity({ steps, running }: { steps: Step[]; running: boolean }) {
+// Sample bursts instead of animating every intermediate state or delaying actual work.
+function usePacedSteps(live: Step[], immediate: boolean) {
+  const [snapshot, setSnapshot] = useState(live);
+  const latest = useRef(live);
+  useEffect(() => { latest.current = live; }, [live]);
+  const pending = live !== snapshot;
+  useEffect(() => {
+    if (!pending) return;
+    if (immediate) { setSnapshot(latest.current); return; }
+    const timer = window.setTimeout(() => setSnapshot(latest.current), 360);
+    return () => clearTimeout(timer);
+  }, [pending, immediate, snapshot]);
+  return immediate ? live : snapshot;
+}
+
+const Activity = memo(function Activity({ steps: live, running }: { steps: Step[]; running: boolean }) {
   const [open, setOpen] = useState(false);
   const reduce = useReducedMotion();
+  const steps = usePacedSteps(live, !running || open || !!reduce);
   const { calls, active, files, failed, latest } = summarize(steps, running);
   const stacked = steps.length > 2;
   const visible = !stacked ? steps : open ? [] : [...(latest ? [latest] : []), ...active.slice(0, 2)];
@@ -332,7 +348,7 @@ const Activity = memo(function Activity({ steps, running }: { steps: Step[]; run
     initial: reduce ? false as const : { opacity: 0, height: 0, y: 4 },
     animate: { opacity: 1, height: "auto", y: 0 },
     exit: reduce ? undefined : { opacity: 0, height: 0, y: -4 },
-    transition: { duration: reduce ? 0 : 0.16, ease: EASE },
+    transition: { duration: reduce ? 0 : 0.24, ease: EASE },
   };
   return (
     <Trace>
@@ -468,7 +484,7 @@ const NOTE_ICONS: Record<string, React.ReactNode> = {
   imported: <ImportIcon />,
 };
 
-function Note(props: { kind: string; tone: Tone; text: string; detail?: string }) {
+function Note(props: { kind: string; tone: Tone; text: string; detail?: string; markdown?: boolean }) {
   const icon = props.tone === "error" ? <TriangleAlertIcon /> : (NOTE_ICONS[props.kind] ?? <InfoIcon />);
   const tone = props.tone === "error" ? "text-destructive" : "text-muted-foreground/80";
   if (!props.detail)
@@ -479,16 +495,19 @@ function Note(props: { kind: string; tone: Tone; text: string; detail?: string }
       </Marker>
     );
   return (
-    <Trace className="items-center">
-      <TraceCollapsible className="items-center">
-        <TraceCollapsibleTrigger className={`mx-auto text-xs ${tone}`}>
+    <Trace>
+      <TraceCollapsible>
+        <TraceCollapsibleTrigger className={`text-xs ${tone}`}>
           <TraceLine status={props.tone === "error" ? "error" : undefined} className="text-xs">
             <TraceIcon className="size-3.5 [&_svg]:size-3.5">{icon}</TraceIcon>
             <TraceTitle>{props.text}</TraceTitle>
           </TraceLine>
         </TraceCollapsibleTrigger>
-        <TraceCollapsibleContent className="w-full max-w-2xl self-center">
-          <div className="max-h-80 overflow-auto text-xs whitespace-pre-wrap">{props.detail}</div>
+        <TraceCollapsibleContent className="ml-[18px] pl-[15px]">
+          <div className="max-h-80 overflow-auto wrap-anywhere">
+            {props.markdown ? <div className="text-subtle"><Markdown text={props.detail} /></div>
+              : <div className="text-xs whitespace-pre-wrap">{props.detail}</div>}
+          </div>
         </TraceCollapsibleContent>
       </TraceCollapsible>
     </Trace>

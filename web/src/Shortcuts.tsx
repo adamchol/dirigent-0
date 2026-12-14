@@ -1,3 +1,4 @@
+import { command as isCommand } from "./keys.ts";
 import { useEffect } from "react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 
@@ -36,7 +37,8 @@ export function Shortcuts(props: {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey) return;
-      const modified = e.ctrlKey || e.metaKey;
+      const modified = isCommand(e);
+      if (!modified && (e.ctrlKey || e.metaKey)) return;
       if (!modified && (e.target !== document.body || !/^[a-z?]$/i.test(e.key))) return;
       if (modified && e.key === "Enter") {
         const form = (e.target as HTMLElement).closest<HTMLFormElement>('[role="dialog"] form');
@@ -57,8 +59,8 @@ export function Shortcuts(props: {
     return () => window.removeEventListener("keydown", shortcut);
   });
   const keys = [...commands.map(([key, name]) => [props.modifier + key, name]),
-    ["Enter", "Send message · desktop"], ["Shift+Enter", "New line"], ["↑ ↓ / Enter", "Navigate and open a match"],
-    ["1–8 / 0", "Pick an option / custom answer"], [props.modifier + "Enter", "Submit answers or send message"],
+    ["Enter", "Send or steer · desktop"], ["Shift+Enter", "New line"], ["↑ ↓ / Enter", "Navigate and open a match"],
+    ["1–8 / 0", "Pick an option / custom answer"], [props.modifier + "Enter", "Queue next turn · otherwise send or submit"],
     [props.modifier + "Backspace", "Focus Skip from a choice"], ["← →", "Provide or decline a secret"],
     ["Tab / Space", "Move between actions / activate"], ["Esc", "Close or leave editor"]];
   return <Dialog open={props.open} onOpenChange={props.setOpen}>

@@ -61,9 +61,11 @@ Type in the composer and press **Enter** (Shift+Enter for a new line). Unsent te
 private draft for the session owner, outside the conversation. Your message shows as
 **Sending**, then **Queued** until a turn takes it. If the session is idle, sending starts it.
 
-While a turn runs, the composer says **Steer the running turn…**: what you send joins that turn,
-and the model reads it at its next step. The **Stop** button next to it interrupts the turn; the
-session stays up and waits for your next message.
+While a turn runs, **Steer** (Enter on desktop) joins that turn at the model's next step.
+**Queue** (⌘+Enter on Apple devices, Ctrl+Enter elsewhere) starts a separate turn later. Each
+queued message gets its own turn, in order. Above the composer you can edit its text, cancel it,
+or **Steer now** until the player takes it. Changes don't erase earlier events from the log.
+The square **Stop** button replaces Send and interrupts just the current turn, not the queue.
 
 Only the owner can write. Viewers see why the composer is closed, and so does anyone looking at an
 archived session.

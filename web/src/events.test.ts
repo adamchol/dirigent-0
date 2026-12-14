@@ -4,6 +4,21 @@ import { pendingInputs, attached, attachedBefore, callStart, logStart, PAGE, sta
 
 let offset = 0;
 
+test("queued messages join the transcript only when taken; only acknowledged edits and cancels count", () => {
+  const rows = [row("a", "queued_message", { text: "later" }), row("b", "queued_message", { text: "second" }),
+    row("edit", "queue_change", { input: "b", action: "edit", text: "first" }),
+    row("cancel", "queue_change", { input: "a", action: "cancel" })];
+  expect(timeline(rows).queue.map(m => m.text)).toEqual(["later", "second"]);
+  rows.push(row("ack", "queue_applied", { change: "edit" }));
+  expect(timeline(rows).items).toEqual([]);
+  expect(timeline([...rows, row("race", "turn_started", { input: "a" })]).items[0]).toMatchObject({ text: "later" });
+  rows.push(row("ack2", "queue_applied", { change: "cancel" }), row("s", "steered", { input: "b" }));
+  expect(timeline(rows).queue).toEqual([]);
+  expect(timeline(rows).items).toMatchObject([{ text: "first", queued: false }]);
+  expect(timeline(rows.slice(-2), "activity", undefined, rows.slice(0, -2)).items).toEqual(timeline(rows).items);
+  expect(timeline([], "activity", undefined, rows).items).toEqual([]);
+});
+
 test("questions and secrets stay pending independently across turns and player replacements", () => {
   const ask = (id: string, name: string, input: unknown) => [
     row(`m${id}`, "assistant_message", { content: [{ type: "tool_call", id: "mock-1", name, input }], usage: usage(1, 1) }),
@@ -64,7 +79,8 @@ test("compaction is live across retries, not a permanent activity entry", () => 
   expect(timeline(rows, "conversation").compactingSince).toBe(12345);
   expect(timeline(rows).items.some(item => item.key === "c")).toBe(false);
   const done = row("done", "compacted", { summary: "shorter", first_kept: "m", usage: usage(5, 1) });
-  expect(timeline([...rows, done]).items.at(-1)).toMatchObject({ text: "context compacted", detail: "shorter" });
+  expect(timeline([...rows, done]).items.at(-1)).toMatchObject({ text: "context compacted", detail: "shorter", markdown: true });
+  expect(timeline([...rows, done], "all").items.at(-1)).not.toHaveProperty("markdown");
   for (const end of [done, row("f", "compaction_failed", { message: "failed" }), row("cancel", "model_cancelled"),
     row("end", "turn_ended", { reason: "aborted" }), row("stop", "player_detached", { epoch: 1 }),
     row("fail", "player_failed", { epoch: 1, error: "lost" }), row("next", "turn_started", { input: "m2" })]) {
