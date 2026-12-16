@@ -9,8 +9,8 @@ nix develop      # Rust, Bun, Helm, the stack's services and scripts (dnvr)
 dnvr up          # the whole stack, as local processes
 ```
 
-The stack ([`nix/stack.nix`](../nix/stack.nix), [`nix/shell.nix`](../nix/shell.nix)) runs Redpanda,
-ClickHouse (with Keeper), Kafka Connect with the exactly-once sink, the pause server, chlive,
+The stack ([`nix/stack.nix`](../nix/stack.nix), [`nix/shell.nix`](../nix/shell.nix)) runs ClickHouse,
+chlive (journal in `.dnvr/chlive-journal`, disposable results in `.dnvr/chlive-native-cache`),
 Postgres, Garage, control and the web. Each picks its ports and publishes its address to the others;
 migrations run on start. control runs in declared auth with the local runner: players are
 processes under `.dnvr/sessions/`, on the mock model unless you start with `DIRIGENT_PLAYER_ARGS=`.
@@ -36,6 +36,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test                      # unit tests (no services)
 dnvr e2e                        # control's and the player's end-to-end tests, against the running stack
+dnvr native-cutover             # disposable history, journal restart and idempotent retry on dev ClickHouse
 dnvr web-check                  # the web's types and tests
 nixfmt --check $(git ls-files "*.nix")
 nix flake check                 # the chart (version, rendering), migrations replayed, the players' VM booted (KVM)
@@ -51,7 +52,7 @@ sessions. Each release adds its own (`dnvr save-log`).
 ## The test cluster: kube-test
 
 [`nix/kube-test/kube-test.sh`](../nix/kube-test/kube-test.sh) runs the chart on k3s with KubeVirt
-and CloudNativePG, with stand-ins for ClickHouse and Kafka, on this machine or on a test instance
+and CloudNativePG, with a local ClickHouse, on this machine or on a test instance
 (EC2):
 
 | Command | |
@@ -88,7 +89,7 @@ those. The version (`<appVersion>+<commit>`) isn't built into control, the playe
 images tell it to them (`DIRIGENT_VERSION`, and the player's disk), so a commit or a release that
 doesn't change their code doesn't rebuild them; only the CLI is built with it. The Rust
 dependencies (`dirigent.deps`) change only with `Cargo.lock`. The e2e jobs push the dev shell's
-closure to `dirigent.cachix.org` (all of it but cache.nixos.org's: chlive, ClickHouse, Redpanda, …),
+closure to `dirigent.cachix.org` (all of it but cache.nixos.org's: chlive, ClickHouse, …),
 which CI, nixbuild.net and your machines then substitute.
 
 ## Releasing

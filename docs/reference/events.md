@@ -1,6 +1,6 @@
 # Events
 
-A session's log is a sequence of rows, one per event, in the Kafka topic `session_events` and the
+A session's log is a sequence of rows, one per event, in the native `session_events` journal and the
 ClickHouse table `dirigent.session_events`. chlive serves it live; anything that can read a session
 can follow it, and the session's owner (and its player) write to it.
 
@@ -8,9 +8,9 @@ can follow it, and the session's owner (and its player) write to it.
 
 | Column | Type | |
 |---|---|---|
-| `session_id` | UUID | The Kafka message key, so a session's events stay in order in one partition. |
-| `offset`, `partition` | integers | The message's place in Kafka: a session's events are ordered by `offset`. |
-| `ts` | DateTime64(3), UTC | When Kafka got it. |
+| `session_id` | UUID | The journal key, so a session's events stay in order in one partition. |
+| `offset`, `partition` | integers | The message's place in the journal: a session's events are ordered by `offset`. |
+| `ts` | DateTime64(3), UTC | When chlive took it. |
 | `id` | UUID | The event's own id (inputs are referred to by it). |
 | `author` | string | Who wrote it, set by chlive: `user:<email>`, `player:<id>`, `import:<session>`. |
 | `kind` | string | The event's kind (below). |

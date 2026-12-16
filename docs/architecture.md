@@ -25,19 +25,17 @@ hosts are up) is derived, not stored.
       │ /live                       │ starts                    │ lease stream (tokens, stop)
       ▼                             ▼                           │
    chlive ◀──── reads & writes ── players (one per session) ────┘
-   (WebSocket;                         │
-    grants from Postgres)              │ inserts
-      │  ▲                             ▼
-      │  └── history ── ClickHouse ◀── Kafka Connect sink ◀── Kafka topic `session_events`
-      └────── live tail ─────────────────────────────────────────────┘
+   (WebSocket; grants from Postgres)
+      │  ▲
+      │  └── history ── ClickHouse ◀── flush ── native journal
+      └────── live tail ────────────────────────────┘
 ```
 
 | Component | Role |
 |---|---|
 | **player** (`player/`) | The agent. One process per session: holds the lease, rebuilds the conversation from the log, runs turns, writes every event. |
 | **control** (`control/`) | The control plane: the HTTP API, sign-in, sessions and access, users' keys, secrets and settings (Postgres, of which it's the only writer); leases sessions to players over gRPC and starts players through a runner. |
-| **chlive** ([dialohq/chlive](https://github.com/dialohq/chlive)) | Live queries over Kafka and ClickHouse, over WebSockets: a query's history from ClickHouse, then its live tail from Kafka. Also the write path into the topic. Enforces who may read and write each session. |
-| **The ingestion** (durable ClickHouse sink) | Kafka Connect loading the topic into ClickHouse exactly once; its pause server lets chlive snapshot a table at a known point. |
+| **chlive** ([dialohq/chlive](https://github.com/dialohq/chlive)) | WebSocket reads and writes, authorization, a persistent native journal and asynchronous ClickHouse delivery. |
 | **web** (`web/`) | The UI, and a small server proxying `/api` to control and `/live` to chlive. |
 | **CLI** (`cli/`) | Sign-in, linking accounts, secrets, `sync`, `import`, and `host`, which runs players on users' machines (the player is a library inside it). |
 | **protocol** (`protocol/`) | The events, how a log reads as a conversation (`fold`), the row format and queries, and control's types and gRPC protocol. |
@@ -47,18 +45,15 @@ hosts are up) is derived, not stored.
 
 **Writing.** Players, users (through the web or CLI) and dirigents insert rows through chlive,
 signed in with a token. chlive checks the writer may insert that kind into that session (owners
-write inputs, players write anything, viewers nothing), sets the row's `author`, and produces it to
-the Kafka topic `session_events`, keyed by session, so a session's events keep their order in one
-partition.
+write inputs, players write anything, viewers nothing), sets the row's `author`, and commits it to
+the `session_events` journal, keyed by session. Acknowledgement means committed, not flushed.
 
-**Loading.** Kafka Connect's ClickHouse sink inserts the topic into `dirigent.session_events`,
-exactly once: it keeps its progress in a KeeperMap table, in step with what it inserted, and adds
-each message's partition, offset and timestamp. The table is ordered by `(session_id, offset)`.
+**Loading.** chlive flushes to `dirigent.session_events` with partition, offset and timestamp.
+The MergeTree is ordered by `(session_id, offset)`. Retry deduplication is bounded, not an atomic
+transaction between the single-voter journal and ClickHouse.
 
-**Reading.** A reader subscribes to a query (a session's events, say). chlive answers from a
-snapshot of the ClickHouse table, made while the pause server holds ingestion at a known offset,
-then follows Kafka from that offset: no gap, no duplicate. The web, players, dirigents and `sync`
-all read this way.
+**Reading.** chlive holds a flush lease while cloning ClickHouse history, then follows the journal
+from the snapshot watermarks. The web, players, dirigents and `sync` all read this way.
 
 **Grants.** chlive learns who may read and write what from Postgres, by logical replication of two
 tables control keeps: `session_access` (owners, viewers, players, importers) and `insert_kinds`
@@ -149,7 +144,7 @@ Two mechanisms, for two needs:
 
 | Store | Holds |
 |---|---|
-| Kafka `session_events` | Every event, for its retention (90 days by default) |
+| chlive journal PVC | Every committed event until flushed and past retention (one day by default) |
 | ClickHouse `dirigent.session_events` | Every event, for good (streamed deltas: a day) |
 | Postgres `dirigent` schema | Sessions, access and leases, users' keys, links, secrets, settings, web sign-ins, GitHub installations, players' systems, the shared store's paths |
 | S3 | Checkpoints (kopia), the players' Nix cache |

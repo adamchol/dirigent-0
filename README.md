@@ -41,15 +41,15 @@ edges and breaking changes between releases (see the [changelog](CHANGELOG.md)).
                        │                 │ starts          │ leases (gRPC)
                        ▼                 ▼                 │
                     chlive ◀──────── players (KubeVirt VMs, or `dirigent host`)
-              (live log, grants)        writes every event │
-                       │                                   ▼
-                       └────── Kafka ──▶ ClickHouse ◀── Kafka Connect (exactly once)
+              (live log, grants)
+                       │
+                       └────── embedded journal ──▶ ClickHouse
 ```
 
 - **The log** is the source of truth: every message, reply, tool call, checkpoint and workspace
-  change is a row in one Kafka topic, loaded exactly once into ClickHouse.
-  [chlive](https://github.com/dialohq/chlive) serves it live over WebSockets (history from
-  ClickHouse, the tail from Kafka) and checks who may read and write each session.
+  change is committed to [chlive](https://github.com/dialohq/chlive)'s persistent journal,
+  then flushed to ClickHouse. chlive serves history and the live tail over WebSockets and
+  checks who may read and write each session. [Cutover from Kafka](docs/operating/operations.md#native-cutover) requires downtime.
 - **control** keeps the little state that isn't the log (sessions, who may use them, users' keys and
   secrets, settings) in Postgres, and leases each session to one player at a time.
 - **A player** takes a session's lease, rebuilds the conversation from the log, and works; another

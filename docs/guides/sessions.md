@@ -134,8 +134,8 @@ next start. It takes its conversation and files along; the agent is told it move
 - **Archive** an idle session to put it away: it keeps everything, but no player takes it and no one
   can write to it. **Unarchive** brings it back.
 - **Delete** an archived session to remove it for good: its events (from ClickHouse), its
-  checkpoints and its secrets. Deletion runs in the background and takes about a minute. The Kafka
-  topic keeps the raw messages until its retention (90 days by default) runs out.
+  checkpoints and its secrets. Deletion runs in the background and takes about a minute. The native
+  journal retains flushed batches for a day by default; disk reclamation can take longer.
 
 ## Limits and errors
 

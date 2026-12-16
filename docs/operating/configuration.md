@@ -30,7 +30,7 @@ own).
 | `images.registry` | `ghcr.io/adamchol` | |
 | `images.tag` | `""` | The chart's appVersion when empty. |
 | `images.pullPolicy` | `IfNotPresent` | |
-| `images.pullSecrets` | `[]` | Names of docker-registry Secrets. VMs' disks use the first. The ingestion has its own (`ingestion.imagePullSecrets`, as `[{name: …}]`). |
+| `images.pullSecrets` | `[]` | Names of docker-registry Secrets. VMs' disks use the first. |
 
 ## auth
 
@@ -86,20 +86,6 @@ dirigent needs, with passwords the chart generates.
 | `clickhouse.secure` | `true` | HTTPS. |
 | `clickhouse.adminSecret` | `""` | Required: a Secret with `username` and `password`. |
 | `clickhouse.cluster` | `""` | Adds `ON CLUSTER` to the users and grants, if access is replicated. |
-
-## kafka
-
-Yours, required. These are chlive's settings; the ingestion has its own (below).
-
-| Value | Default | |
-|---|---|---|
-| `kafka.bootstrapServers` | `""` | Required. |
-| `kafka.properties` | `{}` | librdkafka properties that aren't secret, e.g. `security.protocol: SASL_SSL`. |
-| `kafka.existingSecret` | `""` | A Secret with the secret ones, as a properties file (`sasl.username=…` lines). |
-| `kafka.propertiesKey` | `librdkafka.properties` | Its key in that Secret. |
-
-One Secret can serve chlive and the ingestion: `librdkafka.properties` for chlive, `client.properties`
-for Kafka Connect (`ingestion.kafka.existingSecret`).
 
 ## checkpoints
 
@@ -209,30 +195,16 @@ Users' own machines running `dirigent host` ([Hosts](../guides/hosts.md)).
 | `networkPolicy.enabled` | `true` | Players' VMs get no ingress, and egress only to DNS, control, chlive, Garage (if on) and addresses outside `clusterCIDRs`. |
 | `networkPolicy.clusterCIDRs` | `[10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]` | Private ranges players can't reach. An S3 endpoint inside them (other than the chart's Garage) is blocked for players: narrow the list, or disable the policy. |
 
-## ingestion
-
-The `durable-clickhouse-sink` subchart: Kafka Connect with an exactly-once ClickHouse sink, its pause
-server (which chlive uses to snapshot tables consistently) and a recovery controller. It doesn't see
-the values above; give it its own.
+## Native journal
 
 | Value | Default | |
 |---|---|---|
-| `ingestion.enabled` | `true` | Off, run the pipeline yourself (below). |
-| `ingestion.pauseServerUrl` | `""` | Required with `enabled: false`: your pause server. |
-| `ingestion.kafka.bootstrapServers` | `""` | Required. |
-| `ingestion.kafka.existingSecret` | `""` | Kafka Connect's secret properties (`client.properties`). |
-| `ingestion.kafka.replicationFactor`, `internalTopicReplicationFactor` | `3` | `1` for a single broker. |
-| `ingestion.clickhouse.host`, `port`, `secure` | `""`, `8443`, `true` | Required: the same ClickHouse. |
-| `ingestion.pauseServer.keeperAddress` | `""` | Required: ClickHouse Keeper's `host:port`. |
-| `ingestion.connect.replicas` | `2` | |
-| `ingestion.connect.errors.deadLetterQueue.replicationFactor` | `3` | `1` for a single broker. |
-| `ingestion.pipelines` | one, `session-events` | Topic and table `session_events` in database `dirigent`, with the transforms below. |
+| `chlive.journal.storage` | `20Gi` | Single voter PVC. Size for peak ingestion, retained rows, outages and checkpoint headroom. |
+| `chlive.journal.storageClass` | `""` | Cluster default when empty. |
+| `chlive.journal.existingClaim` | `""` | Use an existing dedicated PVC instead of creating `dirigent-chlive-journal`. |
+| `chlive.journal.initialOffset` | `"0"` | First offset for each partition, as a decimal string. [Cutover](operations.md#native-cutover) requires a value above all historical offsets. |
+| `chlive.journal.partitions` | `3` | Logical partitions (1–128), not replicas. |
+| `chlive.journal.retentionSeconds` | `86400` | Retain flushed batches this long (at least 60 seconds; 0 disables expiry). |
 
-The pipeline adds each message's partition, offset and timestamp to its row, the timestamp as UTC
-text (`yyyy-MM-dd'T'HH:mm:ss.SSS'Z'`), and inserts with
-`async_insert=0,insert_deduplicate=1,date_time_input_format=best_effort`. Its topic keeps messages
-90 days (set a pipeline's `retentionMs` to change it).
-
-With `ingestion.enabled: false`, run an equivalent pipeline: topic and table `session_events`,
-database `dirigent`, the same transforms, and `date_time_input_format=best_effort` on ClickHouse
-before 26.x.
+Keep the original initial offset, partition count, retention and destination mapping on upgrades.
+The journal is not a cache. Never mount it on more than one process.
