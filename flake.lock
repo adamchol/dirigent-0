@@ -2,9 +2,6 @@
   "nodes": {
     "chlive": {
       "inputs": {
-        "continuous-backup": [
-          "continuous-backup"
-        ],
         "crane": [
           "crane"
         ],
@@ -23,35 +20,19 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796125200,
-        "narHash": "sha256-221naM/NTx9wcR02uMkHPCPntdfwIKr2MLEjuN0tZ/g=",
-        "ref": "master",
-        "rev": "02496395a5e425804e8c22193efaf84564eeff9a",
-        "revCount": 135,
+        "lastModified": 1797435609,
+        "narHash": "sha256-7nrooaRxqX76jZTmsrCZ3RBIhtDY6R/SyUyD5rQccE0=",
+        "ref": "native-ingestion",
+        "rev": "e09d71b71f93885af8ac6a776da7339cd59cea64",
+        "revCount": 146,
         "type": "git",
         "url": "https://github.com/dialohq/chlive"
       },
       "original": {
-        "ref": "master",
+        "ref": "native-ingestion",
+        "rev": "e09d71b71f93885af8ac6a776da7339cd59cea64",
         "type": "git",
         "url": "https://github.com/dialohq/chlive"
-      }
-    },
-    "continuous-backup": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794152958,
-        "narHash": "sha256-qdCB0B0fBItMTLCQ8VJCLREaO5CDaTcnD+hZmQ+thHE=",
-        "owner": "dialohq",
-        "repo": "clickhouse-continuous-backup",
-        "rev": "f86f9f67ed8e6b89e913557830c86f92d958ed70",
-        "type": "github"
-      },
-      "original": {
-        "owner": "dialohq",
-        "ref": "main",
-        "repo": "clickhouse-continuous-backup",
-        "type": "github"
       }
     },
     "crane": {
@@ -175,7 +156,6 @@
     "root": {
       "inputs": {
         "chlive": "chlive",
-        "continuous-backup": "continuous-backup",
         "crane": "crane",
         "dnvr": "dnvr",
         "flake-parts": "flake-parts",

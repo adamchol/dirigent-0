@@ -1,12 +1,10 @@
-# The dnvr dev shell: the Rust toolchain, the local event system (nix/stack.nix: Redpanda,
-# ClickHouse, Kafka Connect with the ClickHouse sink, the pause server, chlive, Postgres), the
+# The dnvr dev shell: the Rust toolchain, native chlive, ClickHouse, Postgres, the
 # control plane running the started sessions' players (mock provider), with a dev session, and
 # scripts.
 {
   pkgs,
   presets,
   dnvrState,
-  continuous-backup,
   clickhouse,
   chlive,
   chliveClient,
@@ -35,17 +33,14 @@ let
       pkgs
       presets
       dnvrState
-      continuous-backup
       clickhouse
       chlive
       openmig
       postgresql
       ;
-    topics = [ "session_events" ];
-    database = "dirigent";
     accessFile = "scripts/clickhouse-dev-access.sql";
     serverConfig = "nix/chlive.toml";
-    cacheDir = ".dnvr/chlive-cache";
+    cacheDir = ".dnvr/chlive-native-cache";
     # the checkpoints' object store and kopia repository, and control's players' sessions
     # (workspaces and players' state)
     extraData = [
@@ -53,29 +48,17 @@ let
       ".dnvr/kopia"
       ".dnvr/sessions"
     ];
-    # each row also stores its message's partition, offset and timestamp (db/clickhouse),
-    # which chlive reads from the messages for live rows (nix/chlive.toml)
-    # (the timestamp as UTC ISO text, which every ClickHouse version reads the same; see
-    # chart/dirigent/values.yaml)
-    # chlive verifies control's credentials with its key's public half (nix/chlive.toml)
-    chliveEnv.KEYS = "dnvr://keys/ready";
-    connectorSettings.session_events = {
-      transforms = "kafka,ts";
-      "transforms.kafka.type" = "org.apache.kafka.connect.transforms.InsertField$Value";
-      "transforms.kafka.partition.field" = "partition";
-      "transforms.kafka.offset.field" = "offset";
-      "transforms.kafka.timestamp.field" = "ts";
-      "transforms.ts.type" = "org.apache.kafka.connect.transforms.TimestampConverter$Value";
-      "transforms.ts.field" = "ts";
-      "transforms.ts.target.type" = "string";
-      "transforms.ts.format" = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'";
-      clickhouseSettings = "async_insert=0,insert_deduplicate=1,date_time_input_format=best_effort";
+    chliveEnv = {
+      KEYS = "dnvr://keys/ready";
+      CHLIVE_ADMIN_TOKEN = "dirigent-local-dev";
     };
   };
 
   # For scripts run in the shell: the running stack's addresses; a value already set wins.
   stackEnv = ''
     export CHLIVE_URL="''${CHLIVE_URL:-$(dnvr-state get chlive.url)}"
+    export DIRIGENT_JOURNAL_URL="$(dnvr-state get chlive.httpUrl)"
+    export DIRIGENT_JOURNAL_TOKEN=dirigent-local-dev
     export DIRIGENT_CLICKHOUSE_URL="''${DIRIGENT_CLICKHOUSE_URL:-$(dnvr-state get clickhouse.httpUrl | sed 's|://|://default:@|')}"
     export DIRIGENT_POSTGRES_URL="''${DIRIGENT_POSTGRES_URL:-$(dnvr-state get postgres.url)}"
     export DIRIGENT_CONTROL_POSTGRES="''${DIRIGENT_CONTROL_POSTGRES:-$(dnvr-state get postgres.url | sed 's|://[^@]*@|://dirigent_control@|')}"
@@ -91,7 +74,7 @@ let
 in
 { ... }:
 {
-  description = "dirigent: the control plane running players (mock provider) over chlive (Redpanda + ClickHouse + Kafka Connect + pause server + chlive + Postgres)";
+  description = "dirigent: the control plane running players (mock provider) over native chlive, ClickHouse and Postgres";
 
   defaultRunner = "rex";
 
@@ -123,8 +106,6 @@ in
     # the session the dev player runs, `user:dev`'s
     DIRIGENT_SESSION = "d1a1e000-0000-4000-8000-000000000001";
   };
-
-  inherit (stack) prerun;
 
   processes = stack.processes // {
     # Control's signing key, made once in .dnvr/control-key (kept by `reset-data`): `key.pem`,
@@ -159,6 +140,8 @@ in
         # for the players
         CHLIVE_URL = "dnvr://chlive/url";
         DIRIGENT_KOPIA_TOKEN = "dnvr://kopia-repo/token";
+        DIRIGENT_JOURNAL_URL = "dnvr://chlive/httpUrl";
+        DIRIGENT_JOURNAL_TOKEN = "dirigent-local-dev";
         # where it deletes deleted sessions' events (scripts/clickhouse-dev-access.sql's user)
         CH_HTTP_URL = "dnvr://clickhouse/httpUrl";
         CH_ACCESS = "dnvr://migrate-clickhouse/ready";
@@ -413,6 +396,20 @@ in
         pkgs.kubernetes-helm
       ];
       text = ''exec bash ${./push-images.sh} "$@"'';
+    };
+    native-cutover = {
+      description = "Test historical offsets and journal restart on the running dev ClickHouse";
+      runtimeInputs = [
+        dnvrState
+        chlive
+        pkgs.bun
+        pkgs.coreutils
+      ];
+      text = ''
+        cd "$DNVR_ROOT"
+        ${chliveClientCopy}
+        exec timeout 90 bun scripts/native-cutover.ts
+      '';
     };
     e2e = {
       description = "Run the control plane's and the player's tests against the running stack (mock provider)";

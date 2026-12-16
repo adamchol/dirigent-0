@@ -7,9 +7,14 @@ snapshot_password = "chlive_snap"
 # made by the migrations (db/clickhouse)
 snapshot_database = "chlive_snapshots"
 
+[ingestion]
+dir = ".dnvr/chlive-journal"
+namespace = "dirigent"
+partitions = 3
+retention_secs = 86400
+
 [cache]
-# stored results; `reset-data` deletes them with the data they point into
-dir = ".dnvr/chlive-cache"
+dir = ".dnvr/chlive-native-cache"
 
 [tables]
 # made by the migrations (db/clickhouse)
@@ -17,10 +22,9 @@ database = "dirigent"
 
 [tables.session_events]
 [tables.session_events.columns]
-# stored by the sink connector's InsertField transform (nix/shell.nix)
-offset = { kafka = "offset" }
-partition = { kafka = "partition" }
-ts = { kafka = "timestamp" }
+offset = { journal = "offset" }
+partition = { journal = "partition" }
+ts = { journal = "timestamp" }
 
 # Who a connection is: the subject of a credential control signed (`player:<id>` from a lease,
 # a dirigent's owner, or in dev whoever control's `declared` auth signs for at `POST /token`),
