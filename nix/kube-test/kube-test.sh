@@ -1,5 +1,5 @@
 # The chart on a test cluster here: k3s (its state in .dnvr/k3s; pods 10.42/16, services
-# 10.43/16), KubeVirt and CloudNativePG, stand-ins for ClickHouse and Kafka (stand-ins.yaml), the
+# 10.43/16), KubeVirt and CloudNativePG, a stand-in for ClickHouse (stand-ins.yaml), the
 # images loaded straight into k3s, and the chart with values.yaml (mock players).
 #   kube-test up        start k3s (in the background; its log in .dnvr/k3s/k3s.log); with the
 #                       chart installed, restart what doesn't come back by itself
@@ -66,19 +66,12 @@ up() {
   fi
 }
 
-# Connect's and the pause server's connections to Kafka and Keeper, and chlive's to them, don't
-# come back by themselves when those restart (k3s did, or the stand-ins changed): they're
-# restarted.
+# Reopen the retained journal after the test cluster restarts.
 heal() {
-  kubectl -n dirigent wait deploy/clickhouse deploy/redpanda --for=condition=Available --timeout=300s \
-    >/dev/null || true
-  for d in dirigent-ingest-connect dirigent-ingest-pause-server dirigent-chlive; do
-    kubectl -n dirigent rollout restart "deploy/$d" >/dev/null
-  done
-  for d in dirigent-ingest-connect dirigent-ingest-pause-server dirigent-chlive dirigent-control; do
-    kubectl -n dirigent rollout status "deploy/$d" --timeout=300s >/dev/null || true
-  done
-  say "the ingestion and chlive restarted"
+  kubectl -n dirigent wait deploy/clickhouse --for=condition=Available --timeout=300s
+  kubectl -n dirigent rollout restart deploy/dirigent-chlive
+  kubectl -n dirigent rollout status deploy/dirigent-chlive --timeout=300s
+  kubectl -n dirigent rollout status deploy/dirigent-control --timeout=300s
 }
 
 load() {
@@ -130,11 +123,7 @@ prepare() {
     >/dev/null
   kubectl -n kubevirt scale deploy/virt-operator --replicas=1 >/dev/null
   kubectl -n cnpg-system wait deploy/cnpg-controller-manager --for=condition=Available --timeout=300s
-  kubectl -n dirigent wait deploy/clickhouse deploy/redpanda --for=condition=Available --timeout=300s
-  # dev-container mode makes any topic a client asks for, and Connect's own topics, made that way
-  # before Connect makes them, aren't compacted: Connect won't start
-  kubectl -n dirigent exec deploy/redpanda -- rpk cluster config set auto_create_topics_enabled false \
-    >/dev/null
+  kubectl -n dirigent wait deploy/clickhouse --for=condition=Available --timeout=300s
 }
 
 install() {
@@ -209,16 +198,7 @@ scenario() {
     return 1
   fi
   echo "installed in $((SECONDS - start))s" >>"$out/summary.txt"
-  # Connect, restarted, gives its connector to a worker only once the one before is given up for
-  # gone (scheduled.rebalance.max.delay.ms, 5 minutes); until then chlive can't read the logs
-  start=$SECONDS
-  if timeout 420 bash -c 'until kubectl -n dirigent exec deploy/dirigent-ingest-connect -c connect -- \
-    curl -fs localhost:8083/connectors/dirigent-ingest-session-events/status 2>/dev/null |
-    grep -q "\"tasks\":\[{\"id\":0,\"state\":\"RUNNING\""; do sleep 5; done'; then
-    echo "ingesting in $((SECONDS - start))s" >>"$out/summary.txt"
-  else
-    echo "the session_events connector isn't running (logs/dirigent-ingest-connect.log)" >>"$out/summary.txt"
-  fi
+  kubectl -n dirigent rollout status deploy/dirigent-chlive --timeout=300s >>"$out/summary.txt" || return 1
 
   collect "$out/vms" "$out/writers" &
   local collector=$!
@@ -257,11 +237,10 @@ scenario() {
 }
 
 # What happened: the pods' logs, the events, the VMs' and pods' state, control's answers, and
-# the test sessions' events (from ClickHouse, a few seconds after, for the sink).
+# the test sessions' events (from ClickHouse, a few seconds after, for the native flush).
 gather() {
   local out=$1 d s
-  for d in dirigent-control dirigent-chlive dirigent-web dirigent-ingest-connect \
-    dirigent-ingest-pause-server dirigent-ingest-recovery; do
+  for d in dirigent-control dirigent-chlive dirigent-web; do
     kubectl -n dirigent logs "deploy/$d" --all-containers --prefix >"$out/logs/$d.log" 2>&1 || true
   done
   # Postgres's (CloudNativePG's: its instances and their initdb and join jobs)

@@ -4,10 +4,3 @@ description: Headless coding agents (players) in KubeVirt VMs, directed through 
 type: application
 version: 0.1.25
 appVersion: 0.1.25
-# continuous-backup's chart: Kafka Connect with the ClickHouse sink, its connectors, and the pause
-# server. Vendored into charts/ by the flake (`nix build .#chart`) until it's published.
-dependencies:
-  - name: durable-clickhouse-sink
-    version: 0.1.0
-    alias: ingestion
-    condition: ingestion.enabled

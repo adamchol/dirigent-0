@@ -31,9 +31,7 @@ rules:
       - dirigent-control-postgres
       - dirigent-chlive-postgres
       - dirigent-clickhouse
-      - dirigent-clickhouse-sink
-      - dirigent-clickhouse-pause
-      - dirigent-clickhouse-recovery
+      - dirigent-chlive-admin
       - dirigent-kopia-password
       {{- if .Values.checkpoints.garage.enabled }}
       - dirigent-garage
@@ -196,6 +194,10 @@ spec:
             # where deleted sessions' events are deleted, as `dirigent_control`
             - name: DIRIGENT_CLICKHOUSE_URL
               value: "{{ if .Values.clickhouse.secure }}https{{ else }}http{{ end }}://{{ .Values.clickhouse.host }}:{{ .Values.clickhouse.port }}"
+            - name: DIRIGENT_JOURNAL_URL
+              value: http://dirigent-chlive:8080
+            - name: DIRIGENT_JOURNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: dirigent-chlive-admin, key: token } }
             - name: DIRIGENT_CLICKHOUSE_PASSWORD
               valueFrom: { secretKeyRef: { name: dirigent-clickhouse, key: dirigent_control } }
             {{- $s3 := .Values.checkpoints.s3 }}

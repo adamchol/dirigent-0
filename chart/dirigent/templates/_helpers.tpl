@@ -36,14 +36,6 @@ dirigent-garage
 {{- printf "%s://%s:%v" (ternary "https" "http" .Values.clickhouse.secure) (required "clickhouse.host" .Values.clickhouse.host) .Values.clickhouse.port -}}
 {{- end }}
 
-{{- define "dirigent.pauseServerUrl" -}}
-{{- if .Values.ingestion.enabled -}}
-{{- printf "http://%s-pause-server:%v" .Values.ingestion.fullnameOverride (default 8080 .Values.ingestion.pauseServer.port) -}}
-{{- else -}}
-{{- required "ingestion.pauseServerUrl (ingestion disabled)" .Values.ingestion.pauseServerUrl -}}
-{{- end -}}
-{{- end }}
-
 {{- define "dirigent.pullSecrets" -}}
 {{- with .Values.images.pullSecrets }}
 imagePullSecrets:
