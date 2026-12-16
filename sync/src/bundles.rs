@@ -9,7 +9,7 @@ use dirigent_protocol::Event;
 
 use crate::Snapshot;
 
-/// The base64 characters a row carries at most: well within a Kafka message (1 MB by default).
+/// The base64 characters a row carries at most: well within the journal's request limit.
 pub const PART: usize = 512 * 1024;
 
 /// A commit's whole bundle, as read back.

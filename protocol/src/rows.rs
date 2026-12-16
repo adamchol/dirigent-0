@@ -1,4 +1,4 @@
-//! How a session lives in the event system: rows inserted through chlive into one Kafka topic,
+//! How a session lives in the event system: rows inserted through chlive into one native journal,
 //! keyed by the session id (so a session stays in one partition), each message one row of the
 //! ClickHouse table of the same name (see `db/clickhouse`), read back with chlive queries in
 //! offset order.
@@ -34,7 +34,7 @@ pub struct RowError {
 }
 
 /// One row of the log: `kind` is the event's type, `data` its fields as JSON (empty for none).
-/// `offset`, `partition` and `ts` are the Kafka message's, added on ingestion (and by chlive on
+/// `offset`, `partition` and `ts` are the journal row's, added on ingestion (and by chlive on
 /// live rows), and `author` is who inserted it (chlive's subject: `user:<name>`,
 /// `player:<id>`), set by chlive; so a writer never sends them, and a row serializes to what
 /// is inserted.
@@ -268,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kafka_fields_and_the_author_are_read_but_never_sent() {
+    fn the_journal_fields_and_the_author_are_read_but_never_sent() {
         let row = EventRow::new(
             "s",
             "e1".into(),

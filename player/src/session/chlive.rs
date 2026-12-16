@@ -3,7 +3,7 @@
 //! the player do both while it holds the session's lease (its grants come from control).
 //!
 //! - `load` first inserts a [`Event::PlayerAttached`], again until chlive has the lease's grant,
-//!   then subscribes to the log: chlive's snapshot is everything in Kafka at subscribe time, and
+//!   then subscribes to the log: chlive's snapshot includes the committed journal at subscribe time, and
 //!   the subscription goes on with what's appended after it.
 //! - `recv` passes on what users append; the player's own rows coming back are dropped by id,
 //!   since the loop already applied them.
@@ -103,6 +103,13 @@ impl ChliveSession {
         self
     }
 
+    /// The lease owner races its work against this: a failed append must stop the
+    /// player before it can act on history that was never committed.
+    pub fn writer_closed(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let writes = self.writes.clone();
+        async move { writes.closed().await }
+    }
+
     /// Insert `PlayerAttached`, again until chlive takes it: then it has the lease's grant,
     /// for inserts and reads alike.
     async fn attach(&mut self) -> anyhow::Result<()> {
@@ -119,7 +126,7 @@ impl ChliveSession {
         );
         let started = Instant::now();
         loop {
-            match self.client.insert(EVENTS, [&row]).await {
+            match self.client.insert_once(EVENTS, [&row], id.clone()).await {
                 Ok(_) => break,
                 // refused (INVALID_INSERT) until chlive has the grant
                 Err(_) if started.elapsed() < GRANT_WAIT => {
@@ -143,10 +150,43 @@ async fn write(client: LiveClient, mut queue: mpsc::UnboundedReceiver<Write>) {
                 Err(_) => break,
             }
         }
-        let rows = batch.iter().map(|w| &w.row);
-        if let Err(e) = client.insert(EVENTS, rows).await {
-            let kinds: Vec<_> = batch.iter().map(|w| w.row.kind.as_str()).collect();
-            error!(?kinds, "could not append events: {e}");
+        // Keep retry boundaries identical, with room for framing below the 8 MiB limit.
+        let mut start = 0;
+        while start < batch.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < batch.len() {
+                bytes += serde_json::to_vec(&batch[end].row)
+                    .expect("event row")
+                    .len();
+                if end > start && bytes > 4 << 20 {
+                    break;
+                }
+                end += 1;
+            }
+            let rows = &batch[start..end];
+            let append = async {
+                loop {
+                    match client
+                        .insert_once(EVENTS, rows.iter().map(|w| &w.row), rows[0].row.id.clone())
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(e) if matches!(e.code.as_str(), "DISCONNECTED" | "WRITE_FAILED") => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        Err(e) => return Err(e.code),
+                    }
+                }
+            };
+            if let Err(e) = tokio::time::timeout(SEND_TIMEOUT, append)
+                .await
+                .unwrap_or_else(|_| Err("timeout".into()))
+            {
+                error!(reason = %e, "journal append failed; stopping player");
+                return;
+            }
+            start = end;
         }
         for w in batch {
             if let Some(done) = w.done {
@@ -237,13 +277,13 @@ impl Session for ChliveSession {
             self.own.insert(id.clone());
         }
         let (done, wait) = oneshot::channel();
-        let kind = row.kind.clone();
         let _ = self.writes.send(Write {
             row,
             done: Some(done),
         });
-        if tokio::time::timeout(SEND_TIMEOUT, wait).await.is_err() {
-            error!(kind, "timed out appending an event");
+        if wait.await.is_err() {
+            // writer_closed wakes the outer session select; never report a false ack.
+            return std::future::pending().await;
         }
         id
     }
@@ -583,8 +623,8 @@ mod e2e {
             .collect()
     }
 
-    /// Every row has the Kafka fields, in offset order, also when it came live.
-    fn assert_kafka_fields(rows: &[EventRow]) {
+    /// Every row has the journal fields, in offset order, also when it came live.
+    fn assert_journal_fields(rows: &[EventRow]) {
         assert!(
             rows.windows(2).all(|w| w[0].offset < w[1].offset),
             "offsets out of order: {:?}",
@@ -611,7 +651,7 @@ mod e2e {
                 "end:Completed"
             ]
         );
-        assert_kafka_fields(&log);
+        assert_journal_fields(&log);
         first.stop().await;
 
         let second = start(&stack, &session).await;
@@ -626,7 +666,7 @@ mod e2e {
                 "end:Completed"
             ]
         );
-        assert_kafka_fields(&log);
+        assert_journal_fields(&log);
         assert_eq!(attached(&log), [1, 2]);
         // the resumed player's model saw the first exchange
         let reqs = second.provider.requests();

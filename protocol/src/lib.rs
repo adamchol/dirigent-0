@@ -1,5 +1,5 @@
 //! What every component of dirigent shares: a session's events, how they're kept in the event
-//! system (one Kafka topic ingested into a ClickHouse table, read back through chlive), how a
+//! system (one journal flushed into a ClickHouse table, read back through chlive), how a
 //! log of them reads, and how a player holds a session (`control`).
 
 pub mod control;
