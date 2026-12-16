@@ -8,7 +8,7 @@ mock model (no API key, no Kubernetes, nothing paid), then on a real install.
 ### What you need
 
 - Linux (x86_64 or aarch64) with [Nix](https://nixos.org/download) and flakes enabled.
-- About 8 GB of memory and 20 GB of disk: the stack runs Redpanda, ClickHouse, Kafka Connect,
+- About 8 GB of memory and 20 GB of disk: the stack runs ClickHouse,
   Postgres, Garage (S3), chlive, control and the web, and builds control and the player.
 
 ### Start the stack
