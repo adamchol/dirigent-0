@@ -2,6 +2,15 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.1.26 (2026-12-16)
+
+### Breaking deployment change
+- chlive now commits to its own persistent journal and flushes directly to ClickHouse. No Kafka, Connect, pause server or ingestion Keeper required. Existing installations must [drain and fence the old pipeline and set the initial offset](docs/operating/operations.md#native-cutover) **before** upgrading. Do not roll back across the cutover after native writes.
+
+### Fixed
+- Compaction preserves the redacted session notes prefix so the summary call can reuse cached context.
+- Players retry ambiguous journal writes with stable receipts and stop on failed appends. Control waits for committed events to flush before deleting session history.
+
 ## 0.1.25 (2026-12-14)
 
 ### Changed
