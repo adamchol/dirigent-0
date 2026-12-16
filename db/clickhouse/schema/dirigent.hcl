@@ -1,18 +1,12 @@
-# dirigent's ClickHouse: the sessions' events, ingested from Kafka by Kafka Connect's ClickHouse
-# sink (exactly once), each message one row of the table named like its topic; and the roles
-# chlive reads them with. The users with these roles are the deployer's.
+# chlive materializes committed journal rows here. Users are the deployer's.
 
 database "dirigent" {}
 
 # Where chlive makes its snapshots (clones of the tables): `clickhouse.snapshot_database`.
 database "chlive_snapshots" {}
 
-# A session: everything its users and its player write, in the order Kafka took it (`offset`).
-# `offset`, `partition` and `ts` are the message's, added by the sink's InsertField transform
-# (nix/shell.nix); `id` is set by the writer, `kind` is the event's type and `data` its fields.
-# Streaming deltas are for live display only, so they expire after a day.
-# The sink's exactly-once delivery retries an insert with the same block: the window lets
-# ClickHouse drop it (a MergeTree keeps none by default; continuous-backup's preflight checks).
+# Journal metadata: offset, partition and ts. The insert key keeps each session ordered.
+# Keep a deduplication window for bounded retries of interrupted flushes.
 table "dirigent.session_events" {
   engine = MergeTree
   column "session_id" { type = UUID }
@@ -26,17 +20,6 @@ table "dirigent.session_events" {
   order_by = [column.session_id, column.offset]
   ttl      = "toDateTime(ts) + toIntervalDay(1) WHERE kind = 'model_delta'"
   settings = { non_replicated_deduplication_window = 1000 }
-}
-
-# The sink's exactly-once state (the connector's `zkDatabase` / `zkPath`), as continuous-backup
-# creates it: per partition (`<topic>-<p>`), the offsets of the last insert and its state.
-table "dirigent.dirigent_sink_session_events_state" {
-  engine = KeeperMap("/dirigent-sink/session_events")
-  column "key" { type = String }
-  column "minOffset" { type = Int64 }
-  column "maxOffset" { type = Int64 }
-  column "state" { type = String }
-  primary_key = [column.key]
 }
 
 # chlive's reads (`clickhouse.user`): history, from the tables and their snapshots. It also needs

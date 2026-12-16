@@ -15,16 +15,8 @@ use kube::api::{Api, Patch, PatchParams, PostParams};
 use rand::RngCore;
 use tracing::info;
 
-/// ClickHouse's users for chlive, the ingestion and control, which the `migrate` init container
-/// makes (chart/dirigent/templates/_migrate.tpl).
-const CLICKHOUSE: [&str; 6] = [
-    "chlive_ro",
-    "chlive_snap",
-    "dirigent_sink",
-    "dirigent_pause",
-    "dirigent_recovery",
-    "dirigent_control",
-];
+/// Users made by the `migrate` init container (chart/dirigent/templates/_migrate.tpl).
+const CLICKHOUSE: [&str; 3] = ["chlive_ro", "chlive_snap", "dirigent_control"];
 
 /// A Secret as wanted: its name, its type, and a value for each key, used for the keys it lacks.
 struct Wanted {
@@ -48,9 +40,7 @@ pub async fn ensure(garage: bool, keys: Option<&Path>) -> anyhow::Result<()> {
         .await
         .context("connecting to Kubernetes")?;
     let api: Api<Secret> = Api::default_namespaced(client);
-    // the ingestion's Secrets have its users' passwords too: they're taken from this one's, as
-    // it is once ensured, so the two always agree
-    let users = ensure_one(
+    ensure_one(
         &api,
         &Wanted {
             name: "dirigent-clickhouse",
@@ -72,26 +62,13 @@ pub async fn ensure(garage: bool, keys: Option<&Path>) -> anyhow::Result<()> {
         postgres("dirigent-control-postgres", "dirigent_control"),
         postgres("dirigent-chlive-postgres", "dirigent_chlive"),
         one("dirigent-kopia-password", "password", hex(32)),
+        one("dirigent-chlive-admin", "token", hex(32)),
         Wanted {
             name: crate::runner::NIX_SIGNING_SECRET,
             kind: None,
             keys: nix_signing_key(),
         },
     ];
-    for (name, user) in [
-        ("dirigent-clickhouse-sink", "dirigent_sink"),
-        ("dirigent-clickhouse-pause", "dirigent_pause"),
-        ("dirigent-clickhouse-recovery", "dirigent_recovery"),
-    ] {
-        let password = users
-            .get(user)
-            .context("dirigent-clickhouse lacks a user")?;
-        wanted.push(one(
-            name,
-            "clickhouse.properties",
-            properties(user, password),
-        ));
-    }
     if garage {
         wanted.push(Wanted {
             name: "dirigent-garage",
@@ -242,11 +219,6 @@ fn postgres(name: &'static str, role: &str) -> Wanted {
     }
 }
 
-/// The ingestion's `clickhouse.properties`.
-fn properties(user: &str, password: &str) -> String {
-    format!("username={user}\npassword={password}\n")
-}
-
 /// The chart's Garage's key (its id is GK and 24 hex digits, as Garage's are) and RPC secret.
 fn garage_keys() -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -355,13 +327,5 @@ mod tests {
         assert!(hexes(&garage["secretKey"], 64));
         assert!(hexes(&garage["rpcSecret"], 64));
         assert_ne!(hex(32), hex(32));
-    }
-
-    #[test]
-    fn properties_are_the_users() {
-        assert_eq!(
-            properties("dirigent_sink", "pw"),
-            "username=dirigent_sink\npassword=pw\n"
-        );
     }
 }

@@ -1,7 +1,7 @@
 //! Deleting sessions: `DELETE /sessions/{id}` only marks an archived one, taking everyone's
 //! access ([`Store::delete`]); [`prune`] then removes what it left, a step at a time, each safe
 //! to repeat, until its row goes last: what its players left on the runner, its checkpoints
-//! (kopia), and its events (ClickHouse). Kafka keeps its messages until the topic's retention;
+//! (kopia), and its events (ClickHouse). The journal retains flushed batches until expiry;
 //! chlive drops the snapshots that still have them. Control also runs the checkpoints'
 //! repository's maintenance ([`maintain`]), which is what frees the storage of deleted
 //! snapshots.
@@ -21,8 +21,7 @@ use crate::hosts::Hosts;
 use crate::leases::Store;
 use crate::runner::Runner;
 
-/// How long after its marking a session's events are deleted: those its users and player sent
-/// before have reached ClickHouse by then (a later one waits for the next round).
+/// Allow grant revocations to propagate before sampling the journal watermarks.
 const SETTLED: Duration = Duration::from_secs(60);
 const KOPIA_TIMEOUT: Duration = Duration::from_secs(600);
 /// Who control is to the checkpoints' repository: the owner of its maintenance.
@@ -48,6 +47,17 @@ pub struct PruneArgs {
     #[arg(long, env = "DIRIGENT_CLICKHOUSE_PASSWORD", default_value = "")]
     pub clickhouse_password: String,
 
+    /// Native ingestion status endpoint. The token must remain private to control and chlive.
+    #[arg(long, env = "DIRIGENT_JOURNAL_URL", requires = "journal_token")]
+    pub journal_url: Option<String>,
+    #[arg(
+        long,
+        env = "DIRIGENT_JOURNAL_TOKEN",
+        requires = "journal_url",
+        hide_env_values = true
+    )]
+    pub journal_token: Option<String>,
+
     /// The checkpoints' kopia repository (`kopia repository status -t`), which deleted
     /// sessions' snapshots are deleted from and control maintains. Without it (or
     /// `--kopia-token-secret`), checkpoints are off.
@@ -72,6 +82,7 @@ pub struct PruneArgs {
 pub struct Pruner {
     pub attachments: Option<crate::attachments::Storage>,
     clickhouse: ClickHouse,
+    journal: Option<Journal>,
     kopia: Option<Kopia>,
     /// How long after its marking a session's events are deleted ([`SETTLED`]).
     pub settled: Duration,
@@ -98,6 +109,14 @@ impl Pruner {
                 user: args.clickhouse_user.clone(),
                 password: args.clickhouse_password.clone(),
             },
+            journal: args
+                .journal_url
+                .as_ref()
+                .zip(args.journal_token.as_ref())
+                .map(|(url, token)| Journal {
+                    url: format!("{}/admin/ingestion/status", url.trim_end_matches('/')),
+                    token: token.clone(),
+                }),
             kopia: token.map(|token| Kopia {
                 token,
                 state,
@@ -163,6 +182,14 @@ async fn prune_one(
     if !settled {
         return Ok(false);
     }
+    if let Some(journal) = &pruner.journal {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            journal.wait_flushed(&pruner.clickhouse.http),
+        )
+        .await
+        .context("waiting for journal flush")??;
+    }
     let left = pruner
         .clickhouse
         .forget(session)
@@ -204,6 +231,56 @@ pub async fn maintain(pruner: &'static Pruner) {
             Ok(()) => info!(full, "checkpoints maintained"),
             Err(e) => warn!(full, "maintaining the checkpoints: {e:#}"),
         }
+    }
+}
+
+struct Journal {
+    url: String,
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct Position {
+    committed: i64,
+    flushed: i64,
+}
+
+#[derive(Deserialize)]
+struct Watermarks {
+    partitions: std::collections::BTreeMap<String, Position>,
+}
+
+impl Journal {
+    async fn status(&self, http: &reqwest::Client) -> anyhow::Result<Watermarks> {
+        let status: Watermarks = http
+            .post(&self.url)
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({"table":"session_events"}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        anyhow::ensure!(!status.partitions.is_empty(), "missing journal positions");
+        Ok(status)
+    }
+
+    // Freeze the target so unrelated active sessions cannot starve deletion.
+    async fn wait_flushed(&self, http: &reqwest::Client) -> anyhow::Result<()> {
+        let target = self.status(http).await?;
+        let mut current = &target;
+        let mut next;
+        while !target.partitions.iter().all(|(p, t)| {
+            current
+                .partitions
+                .get(p)
+                .is_some_and(|c| c.flushed >= t.committed)
+        }) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            next = self.status(http).await?;
+            current = &next;
+        }
+        Ok(())
     }
 }
 
