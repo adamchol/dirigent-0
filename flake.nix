@@ -17,21 +17,13 @@
     # the rex runner and the Garage preset are on this branch until they're merged
     dnvr.url = "github:dialohq/dnvr/feat/garage-preset";
     dnvr.inputs.nixpkgs.follows = "nixpkgs";
-    # Kafka Connect's ClickHouse sink (exactly once) and its pause server, which chlive's
-    # snapshots go through: its chart (vendored into ours) and the dev stack's; its image is
-    # published (ingestion.connect.image)
-    continuous-backup = {
-      url = "github:dialohq/clickhouse-continuous-backup/main";
-      flake = false;
-    };
     # the chlive server: its TS client (the web's), the dev stack's server and ClickHouse; its
     # image is published as sha-<12 chars of the commit>, the chart's chlive.image (checked)
     chlive = {
-      url = "git+https://github.com/dialohq/chlive?ref=master";
+      url = "git+https://github.com/dialohq/chlive?ref=native-ingestion&rev=e09d71b71f93885af8ac6a776da7339cd59cea64";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-parts.follows = "flake-parts";
       inputs.dnvr.follows = "dnvr";
-      inputs.continuous-backup.follows = "continuous-backup";
       inputs.nix2container.follows = "nix2container";
       inputs.crane.follows = "crane";
     };
@@ -128,12 +120,8 @@
             lib.head (
               builtins.match ".*\n${key}: ([^\n]+)\n.*" (builtins.readFile ./chart/dirigent/Chart.yaml)
             );
-          # the chart, with continuous-backup's vendored in (its dependency)
           chart = pkgs.runCommand "dirigent-chart" { } ''
             cp -r ${./chart/dirigent} $out
-            chmod -R u+w $out
-            mkdir -p $out/charts
-            cp -r ${inputs.continuous-backup}/chart $out/charts/durable-clickhouse-sink
           '';
           images = import ./nix/images.nix {
             inherit
@@ -266,7 +254,6 @@
               openmig
               postgresql
               ;
-            inherit (inputs) continuous-backup;
             inherit chlive chliveClient skopeo;
           };
         };
