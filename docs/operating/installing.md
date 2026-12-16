@@ -23,17 +23,17 @@ needs KubeVirt's `EnableVirtioFsStorageVolumes` feature gate, Kubernetes 1.36
 
 | Service | Used for | Notes |
 |---|---|---|
-| **ClickHouse** (HTTP interface) with **Keeper** | The log's table; the ingestion's exactly-once state (KeeperMap) | An admin user that can create users, roles and grants. ClickHouse needs `keeper_map_path_prefix` configured. Versions before 26.x need dirigent 0.1.9 or later. |
-| **Kafka** | The log's topic | Must support transactions (`read_committed`). Redpanda works. |
+| **ClickHouse** (HTTP interface) | The log's table | An admin user that can create users, roles and grants. Use a fixed destination, not a load balancer across independent local tables. |
+| **Durable storage** | chlive's journal | A ReadWriteOnce PVC writable by UID 65532. |
 | **S3** | Workspace checkpoints (kopia) and the players' Nix cache | Or set `checkpoints.garage.enabled` and the chart runs a single-node Garage. |
 | **Google OAuth clients** | Sign-in (web and CLI) | Below. Not needed with `auth.mode: declared` (development only). |
 | A **GitHub App** | Private repositories | Optional. Below. |
 
 ### What the chart runs
 
-control, chlive, the web, a CloudNativePG `Cluster` (`dirigent-postgres`), the ingestion (Kafka
-Connect with the exactly-once ClickHouse sink, its pause server and recovery controller, from the
-`durable-clickhouse-sink` subchart), optionally Garage, and the players' VMs as control starts them.
+control, chlive with a single persistent voter, the web, a CloudNativePG `Cluster`
+(`dirigent-postgres`), optionally Garage, and the players' VMs as control starts them.
+For existing installations follow [native cutover](operations.md#native-cutover) before upgrading.
 
 ## Sign-in: Google OAuth clients
 
@@ -73,21 +73,13 @@ clickhouse:
   secure: true
   adminSecret: clickhouse-admin    # a Secret with `username` and `password`
 
-kafka:
-  bootstrapServers: kafka.data.svc:9092
-
 checkpoints:
   garage:
     enabled: true                  # or s3.endpoint + s3.existingSecret (accessKey, secretKey)
 
-# the ingestion is a subchart: it takes its own addresses
-ingestion:
-  kafka:
-    bootstrapServers: kafka.data.svc:9092
-  clickhouse:
-    host: clickhouse.data.svc
-  pauseServer:
-    keeperAddress: clickhouse-keeper.data.svc:9181
+chlive:
+  journal:
+    storage: 20Gi
 
 web:
   ingress:
@@ -99,20 +91,7 @@ web:
         secretName: dirigent-tls
 ```
 
-With a single Kafka broker, also lower the ingestion's replication factors (they default to 3):
-
-```yaml
-ingestion:
-  kafka:
-    replicationFactor: 1
-    internalTopicReplicationFactor: 1
-  connect:
-    errors:
-      deadLetterQueue:
-        replicationFactor: 1
-```
-
-The Kafka and ClickHouse sections accept credentials: see [Configuration](configuration.md#kafka).
+See [Configuration](configuration.md#native-journal) for storage, offsets and retention.
 
 ### Install
 
@@ -121,19 +100,17 @@ kubectl create namespace dirigent
 kubectl -n dirigent create secret generic clickhouse-admin \
   --from-literal=username=admin --from-literal=password=…
 
-helm upgrade --install dirigent oci://ghcr.io/adamchol/charts/dirigent --version 0.1.25 \
+helm upgrade --install dirigent oci://ghcr.io/adamchol/charts/dirigent --version 0.1.26 \
   -n dirigent -f my-values.yaml --timeout 20m --wait --wait-for-jobs
 ```
 
 On the first install:
 
-1. The ingestion's hook makes the `session_events` topic (90-day retention).
-2. control's init containers make the chart's Secrets (keys, passwords; see
+1. control's init containers make the chart's Secrets (keys, passwords; see
    [Operations](operations.md#secrets-to-keep)) and run the migrations on Postgres and ClickHouse,
    including the ClickHouse users dirigent's parts use.
-3. chlive waits for control, then starts.
-4. A hook Job creates the S3 buckets and the kopia repository; another registers the ClickHouse sink
-   connector.
+2. chlive waits for control, checks the cutover boundary on a fresh journal, then starts.
+3. A hook Job creates the S3 buckets and the kopia repository.
 
 `--wait-for-jobs` waits for all of it. It takes a few minutes; the first player VM also pulls the
 VM image (a few GB) when the first session starts.
