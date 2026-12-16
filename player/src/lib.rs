@@ -330,6 +330,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
     // Keep scratch (including the browser socket) through cleanup even on lease loss.
     let mut scratch_dir = None;
+    let writer_closed = session.writer_closed();
     let run = async {
         // the spec's, which the lease came with, then as control switches them
         let models = Models {
@@ -428,8 +429,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         };
         agent.run(&mut session, log, detach).await
     };
+    let mut failed_write = false;
     let result = tokio::select! {
         r = run => Some(r),
+        _ = writer_closed => {
+            failed_write = true;
+            Some(Err(anyhow::anyhow!("session journal writer stopped")))
+        }
         _ = lease.lost() => None,
     };
     if let Some(dir) = scratch_dir {
@@ -442,7 +448,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         anyhow::bail!("the session's lease is lost to another player");
     };
     // failed: the session is given back, saying why
-    if let Err(e) = &result {
+    if let (Err(e), false) = (&result, failed_write) {
         let failed = Event::PlayerFailed {
             epoch: lease.epoch,
             error: format!("{e:#}"),

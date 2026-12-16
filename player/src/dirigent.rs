@@ -132,7 +132,11 @@ impl Director {
         let row = EventRow::new(session, uuid::Uuid::new_v4().to_string(), event);
         let started = Instant::now();
         loop {
-            match self.chlive.insert(EVENTS, [&row]).await {
+            match self
+                .chlive
+                .insert_once(EVENTS, [&row], row.id.clone())
+                .await
+            {
                 Ok(ack) => return Ok(ack.offsets.first().map_or(0, |(_, o)| *o)),
                 Err(_) if started.elapsed() < wait => {
                     tokio::time::sleep(Duration::from_millis(200)).await

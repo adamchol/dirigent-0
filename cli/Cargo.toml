@@ -12,7 +12,7 @@ path = "src/main.rs"
 dirigent-protocol = { path = "../protocol" }
 dirigent-sync = { path = "../sync" }
 dirigent-player = { path = "../player" }
-chlive-client = { git = "https://github.com/dialohq/chlive", branch = "master" }
+chlive-client = { git = "https://github.com/dialohq/chlive", rev = "e09d71b71f93885af8ac6a776da7339cd59cea64" }
 futures = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process", "signal", "sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }

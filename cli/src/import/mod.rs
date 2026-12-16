@@ -32,8 +32,7 @@ use crate::api::Api;
 const MAX_ROWS: usize = 1000;
 const MAX_BYTES: usize = 4 << 20;
 
-/// A string longer than this is clipped in its middle, so each row stays well within Kafka's
-/// message size (1 MB by default).
+/// Clip long strings before grouping rows into bounded journal batches.
 const MAX_STRING: usize = 200_000;
 
 /// What's asked of an import.
