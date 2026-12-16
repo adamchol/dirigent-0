@@ -60,7 +60,7 @@ jobs:
             substituters = https://cache.nixos.org/ https://openmig.cachix.org https://dirigent.cachix.org
             trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= openmig.cachix.org-1:Aq6s2uCRbfkN/M9U2czjzjjWrOZVopfe1rv5+1cxLpo= dirigent.cachix.org-1:9st/693o4bC8VbqMDHIoYcYn6Mp4PR/zLNCJ7YSI+GQ=
       # with what it's built from pushed to the dirigent cache (all but cache.nixos.org's: chlive,
-      # ClickHouse, Redpanda, …), which the next run, nixbuild.net and your machines substitute
+      # ClickHouse, …), which the next run, nixbuild.net and your machines substitute
       - uses: cachix/cachix-action@v16
         with:
           name: dirigent
@@ -148,7 +148,7 @@ jobs:
             substituters = https://cache.nixos.org/ https://openmig.cachix.org https://dirigent.cachix.org
             trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= openmig.cachix.org-1:Aq6s2uCRbfkN/M9U2czjzjjWrOZVopfe1rv5+1cxLpo= dirigent.cachix.org-1:9st/693o4bC8VbqMDHIoYcYn6Mp4PR/zLNCJ7YSI+GQ=
       # with what it's built from pushed to the dirigent cache (all but cache.nixos.org's: chlive,
-      # ClickHouse, Redpanda, …), which the next run, nixbuild.net and your machines substitute
+      # ClickHouse, …), which the next run, nixbuild.net and your machines substitute
       - uses: cachix/cachix-action@v16
         with:
           name: dirigent
@@ -171,11 +171,13 @@ jobs:
             tmux new-session -d -s up -x 200 -y 50 \
               "unset TMUX; dnvr up --runner tmux 2>&1 | tee $RUNNER_TEMP/up.log"
             until [ -n "$(dnvr-state get chlive.url 2>/dev/null)" ] &&
-              [ "$(dnvr-state get connectors.ready 2>/dev/null)" = 1 ] &&
+              curl -fs -o /dev/null "$(dnvr-state get chlive.httpUrl 2>/dev/null)/readyz" &&
               curl -fs -o /dev/null "$(dnvr-state get control.url 2>/dev/null)/auth"; do
               sleep 2
             done
             dnvr ps'
+      - name: Native cutover and restart
+        run: nix develop -c dnvr native-cutover
       - name: Test
         run: nix develop -c timeout 3600 dnvr e2e
       - name: Stack logs

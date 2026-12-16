@@ -1,5 +1,4 @@
-# The chart on the test cluster (nix/kube-test): the images loaded into k3s, the stand-ins'
-# ClickHouse and Kafka, Garage, mock players, small everything.
+# Single-voter journal and external ClickHouse stand-in, mock players.
 images:
   registry: docker.io/library
   pullPolicy: Never
@@ -10,8 +9,6 @@ clickhouse:
   port: 8123
   secure: false
   adminSecret: clickhouse-admin
-kafka:
-  bootstrapServers: redpanda:9092
 checkpoints:
   garage:
     enabled: true
@@ -25,31 +22,13 @@ player:
   workspaceSize: 2Gi
   stopGrace: 120
   checkpointMargin: 60
-  # one VM kept booted, which the cluster test takes
   warm:
     count: 1
 control:
-  # its logs as plain text, for kube-test e2e to read
   env:
     NO_COLOR: "1"
 chlive:
   cacheSize: 1Gi
-ingestion:
-  kafka:
-    bootstrapServers: redpanda:9092
-    replicationFactor: 1
-    internalTopicReplicationFactor: 1
-  clickhouse:
-    host: clickhouse
-    port: 8123
-    secure: false
-  connect:
-    replicas: 1
-    errors:
-      deadLetterQueue:
-        replicationFactor: 1
-    resources:
-      requests: { cpu: 100m, memory: 256Mi }
-  pauseServer:
-    replicas: 1
-    keeperAddress: clickhouse:9181
+  journal:
+    storage: 2Gi
+    initialOffset: "85000"

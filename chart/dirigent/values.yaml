@@ -1,19 +1,17 @@
 # dirigent's chart. Its own parts: control (sessions, the players' leases, and their VMs), chlive
 # (the sessions' logs, live), the web UI, and the players' VM template. Required on the cluster:
 # KubeVirt (the players' VMs) and CloudNativePG (the chart's Postgres). Required of you:
-# ClickHouse, Kafka, and S3 for the workspaces' checkpoints (or Garage, deployed by the chart).
+# ClickHouse and S3 for the workspaces' checkpoints (or Garage, deployed by the chart).
 # One install per namespace: its objects are named `dirigent-*`.
 
-# The chart's own: control, web, tools (its Jobs) and player-vm (the players' disk); chlive's, the
-# ingestion's and Garage's are theirs (chlive.image, ingestion.connect.image,
-# checkpoints.garage.image).
+# The chart's own: control, web, tools (its Jobs) and player-vm (the players' disk); chlive's
+# and Garage's are configured separately (chlive.image, checkpoints.garage.image).
 images:
   registry: ghcr.io/adamchol
   # the chart's appVersion when empty
   tag: ""
   pullPolicy: IfNotPresent
-  # Secrets (docker-registry) to pull them with, e.g. for private ghcr packages; the ingestion's
-  # are its own: ingestion.imagePullSecrets ([{name: …}])
+  # Secrets (docker-registry) to pull them with, e.g. for private ghcr packages.
   pullSecrets: []
 
 # Optional WebSearch for coders. Only control gets the Brave Search API key.
@@ -81,7 +79,7 @@ postgres:
   parameters: {}
 
 # Yours, required: its HTTP(S) interface. The admin runs the migrations and makes the users
-# dirigent needs (chlive's, and the ingestion's), with passwords the chart generates.
+# dirigent needs (chlive's and control's), with passwords the chart generates.
 clickhouse:
   host: ""
   port: 8443
@@ -90,18 +88,6 @@ clickhouse:
   adminSecret: ""
   # `ON CLUSTER` for the users and grants, if access is replicated
   cluster: ""
-
-# Yours, required.
-kafka:
-  bootstrapServers: ""
-  # librdkafka properties for chlive, not secret (e.g. security.protocol)
-  properties: {}
-  # A Secret with chlive's secret ones, a properties file (key=value lines, e.g.
-  # sasl.username, sasl.password). The ingestion has its own (ingestion.kafka.existingSecret);
-  # one Secret can serve both, its `client.properties` for Kafka Connect, its
-  # `librdkafka.properties` for chlive.
-  existingSecret: ""
-  propertiesKey: librdkafka.properties
 
 # The workspaces' checkpoints: a kopia repository in S3.
 checkpoints:
@@ -238,7 +224,16 @@ control:
 chlive:
   # the published image of the flake's chlive (sha-<12 chars of its commit>; `nix flake check`
   # checks it)
-  image: { repository: ghcr.io/dialohq/chlive, tag: sha-02496395a5e4, pullPolicy: IfNotPresent }
+  image: { repository: ghcr.io/dialohq/chlive, tag: sha-e09d71b71f93, pullPolicy: IfNotPresent }
+  # One voter. This volume contains acknowledged events not yet in ClickHouse.
+  journal:
+    storage: 20Gi
+    storageClass: ""
+    existingClaim: ""
+    # Immutable after first start. On cutover use a quoted integer above ALL old offsets.
+    initialOffset: "0"
+    partitions: 3
+    retentionSeconds: 86400
   resources:
     requests: { cpu: 250m, memory: 512Mi }
   cacheSize: 10Gi
@@ -287,61 +282,3 @@ networkPolicy:
   # the cluster's pod and service ranges: the players reach the internet, but in the cluster only
   # control, chlive, S3 and DNS
   clusterCIDRs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
-
-# continuous-backup's chart (Kafka Connect with the ClickHouse sink, and the pause server), with
-# dirigent's pipeline. Disabled, it's yours: give pauseServerUrl, and run the session_events
-# pipeline (topic and table session_events, database dirigent, with the transforms below). A
-# deleted session's events are deleted from ClickHouse (by control, as `dirigent_control`), but
-# the topic keeps their messages until its retention (the pipeline's retentionMs, 90 days by
-# default); chlive's snapshots keep them until chlive replaces them.
-ingestion:
-  enabled: true
-  pauseServerUrl: ""
-  fullnameOverride: dirigent-ingest
-  stateNamespace: dirigent
-  # continuous-backup's image, of the flake's commit (its tags are the image's Nix hash), for
-  # Connect and the pause server; its JVM has Kafka's default heap (at most 2 GiB)
-  connect:
-    image:
-      repository: ghcr.io/dialohq/durable-clickhouse-connect
-      tag: qma97pnxbq3czznxdrys14ra3drg7kyn
-  kafka:
-    bootstrapServers: ""
-    existingSecret: ""
-  clickhouse:
-    host: ""
-    port: 8443
-    secure: true
-    database: dirigent
-    # its users, which the migrations make; their passwords are control's (`control ensure-secrets`)
-    credentialsSecret:
-      name: dirigent-clickhouse-sink
-  pauseServer:
-    # ClickHouse Keeper, host:port
-    keeperAddress: ""
-    credentialsSecret:
-      name: dirigent-clickhouse-pause
-  recovery:
-    credentialsSecret:
-      name: dirigent-clickhouse-recovery
-  pipelines:
-    - name: session-events
-      topic: session_events
-      table: session_events
-      database: dirigent
-      # each row also stores its message's partition, offset and timestamp, which chlive reads
-      # the timestamp as UTC ISO text (read "best effort"): ClickHouse 26.8 reads a bare number as
-      # seconds, earlier ones as milliseconds
-      connectorConfig:
-        transforms: kafka,ts
-        transforms.kafka.type: org.apache.kafka.connect.transforms.InsertField$Value
-        transforms.kafka.partition.field: partition
-        transforms.kafka.offset.field: offset
-        transforms.kafka.timestamp.field: ts
-        transforms.ts.type: org.apache.kafka.connect.transforms.TimestampConverter$Value
-        transforms.ts.field: ts
-        transforms.ts.target.type: string
-        transforms.ts.format: "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
-        # which ClickHouse reads only "best effort" (its default `basic` before 26.x refuses the
-        # `T` and `Z`); the sink's own settings kept
-        clickhouseSettings: "async_insert=0,insert_deduplicate=1,date_time_input_format=best_effort"

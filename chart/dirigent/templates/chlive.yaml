@@ -14,6 +14,25 @@ spec:
     app.kubernetes.io/component: chlive
   ports:
     - { name: http, port: 8080, targetPort: http }
+{{- if not .Values.chlive.journal.existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dirigent-chlive-journal
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "dirigent.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.chlive.journal.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.chlive.journal.storage | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -23,7 +42,7 @@ metadata:
     {{- include "dirigent.labels" . | nindent 4 }}
     app.kubernetes.io/component: chlive
 spec:
-  # one: its Postgres replication slot is its own
+  # One voter, one journal, one Postgres replication slot. Never overlap writers.
   replicas: 1
   strategy:
     type: Recreate
@@ -40,43 +59,41 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/chlive-config.yaml") . | sha256sum }}
     spec:
       {{- include "dirigent.pullSecrets" . | nindent 6 }}
+      securityContext:
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
       initContainers:
-        # chlive starts only with every issuer's keys: control's first
         - name: control-keys
-          image: {{ include "dirigent.image" (list . "tools") }}
-          imagePullPolicy: {{ .Values.images.pullPolicy }}
-          command: ["bash", "-c"]
-          args:
-            - timeout 900 bash -c 'until curl -fsS -o /dev/null http://dirigent-control:8090/.well-known/jwks.json; do sleep 2; done'
-      {{- if .Values.kafka.existingSecret }}
-        # the Kafka credentials (librdkafka properties, e.g. sasl.password) join the config here, so
-        # they're only ever in the Secret
-        - name: kafka-properties
           image: {{ include "dirigent.image" (list . "tools") }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
           command: ["bash", "-euo", "pipefail", "-c"]
           args:
             - |
-              cp /etc/chlive/chlive.toml /run/chlive/chlive.toml
-              while IFS= read -r line || [ -n "$line" ]; do
-                line=${line%$'\r'}
-                case "$line" in ''|'#'*|'!'*) continue ;; esac
-                key=${line%%=*}; value=${line#*=}
-                printf '%s = %s\n' "$(jq -Rn --arg s "$key" '$s | gsub("^\\s+|\\s+$"; "")')" "$(jq -Rn --arg s "$value" '$s | sub("^\\s+"; "")')"
-              done < /etc/kafka/client.properties >> /run/chlive/chlive.toml
+              timeout 900 bash -c 'until curl -fsS -o /dev/null http://dirigent-control:8090/.well-known/jwks.json; do sleep 2; done'
+              # A fresh WAL must never reuse offsets already in the destination.
+              if [ ! -s /var/lib/chlive/journal/dirigent/layout ]; then
+                curl -fsS --max-time 120 --user "chlive_ro:$CHLIVE_RO_PASSWORD" "$CH_URL/" \
+                  --data-binary "SELECT throwIf(count() > 0 AND max(offset) >= $BASE, 'Unsafe initial offset: drain and set chlive.journal.initialOffset above history') FROM dirigent.session_events"
+              fi
+          env:
+            - name: BASE
+              value: {{ .Values.chlive.journal.initialOffset | quote }}
+            - name: CH_URL
+              value: {{ include "dirigent.clickhouseUrl" . | quote }}
+            - name: CHLIVE_RO_PASSWORD
+              valueFrom: { secretKeyRef: { name: dirigent-clickhouse, key: chlive_ro } }
           volumeMounts:
-            - { name: config, mountPath: /etc/chlive, readOnly: true }
-            - { name: kafka, mountPath: /etc/kafka, readOnly: true }
-            - { name: run, mountPath: /run/chlive }
-      {{- end }}
+            - { name: journal, mountPath: /var/lib/chlive, readOnly: true }
       containers:
         - name: chlive
           image: "{{ .Values.chlive.image.repository }}:{{ .Values.chlive.image.tag }}"
           imagePullPolicy: {{ .Values.chlive.image.pullPolicy }}
-          args: [--config, {{ ternary "/run/chlive/chlive.toml" "/etc/chlive/chlive.toml" (not (empty .Values.kafka.existingSecret)) }}]
+          args: [--config, /etc/chlive/chlive.toml]
           env:
             - name: CHLIVE_RO_PASSWORD
               valueFrom: { secretKeyRef: { name: dirigent-clickhouse, key: chlive_ro } }
+            - name: CHLIVE_ADMIN_TOKEN
+              valueFrom: { secretKeyRef: { name: dirigent-chlive-admin, key: token } }
             - name: CHLIVE_SNAP_PASSWORD
               valueFrom: { secretKeyRef: { name: dirigent-clickhouse, key: chlive_snap } }
             - name: PG_PASSWORD
@@ -86,26 +103,19 @@ spec:
           ports:
             - { name: http, containerPort: 8080 }
           readinessProbe:
-            httpGet: { path: /healthz, port: http }
+            httpGet: { path: /readyz, port: http }
+            timeoutSeconds: 5
           resources:
             {{- toYaml .Values.chlive.resources | nindent 12 }}
           volumeMounts:
             - { name: config, mountPath: /etc/chlive, readOnly: true }
             - { name: cache, mountPath: /var/cache/chlive }
-            {{- if .Values.kafka.existingSecret }}
-            - { name: run, mountPath: /run/chlive, readOnly: true }
-            {{- end }}
+            - { name: journal, mountPath: /var/lib/chlive }
       volumes:
         - name: config
           configMap: { name: dirigent-chlive }
         - name: cache
           emptyDir: { sizeLimit: {{ .Values.chlive.cacheSize }} }
-        {{- with .Values.kafka.existingSecret }}
-        - name: kafka
-          secret:
-            secretName: {{ . }}
-            items:
-              - { key: {{ $.Values.kafka.propertiesKey }}, path: client.properties }
-        - name: run
-          emptyDir: { medium: Memory }
-        {{- end }}
+        - name: journal
+          persistentVolumeClaim:
+            claimName: {{ default "dirigent-chlive-journal" .Values.chlive.journal.existingClaim | quote }}

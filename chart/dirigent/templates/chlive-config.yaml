@@ -1,4 +1,4 @@
-{{- /* chlive: the sessions' logs, live, from ClickHouse and Kafka; who may read and write them
+{{- /* chlive: the sessions' logs, live, from ClickHouse and the native journal; who may read and write them
 from control's grants in Postgres. Its config as in dev (nix/chlive.toml), with the deployment's
 issuers: control, and Google in oidc auth. */}}
 apiVersion: v1
@@ -20,11 +20,12 @@ data:
     snapshot_password_env = "CHLIVE_SNAP_PASSWORD"
     snapshot_database = "chlive_snapshots"
 
-    [kafka]
-    brokers = {{ .Values.kafka.bootstrapServers | quote }}
-
-    [pause_server]
-    url = {{ include "dirigent.pauseServerUrl" . | quote }}
+    [ingestion]
+    dir = "/var/lib/chlive/journal"
+    namespace = "dirigent"
+    initial_offset = {{ .Values.chlive.journal.initialOffset }}
+    partitions = {{ int .Values.chlive.journal.partitions }}
+    retention_secs = {{ int .Values.chlive.journal.retentionSeconds }}
 
     [cache]
     dir = "/var/cache/chlive"
@@ -34,9 +35,9 @@ data:
 
     [tables.session_events]
     [tables.session_events.columns]
-    offset = { kafka = "offset" }
-    partition = { kafka = "partition" }
-    ts = { kafka = "timestamp" }
+    offset = { journal = "offset" }
+    partition = { journal = "partition" }
+    ts = { journal = "timestamp" }
 
     [auth]
     mode = "jwt"
@@ -85,9 +86,3 @@ data:
       { column = "session_id", provider = "pg", grants = "SELECT session_id FROM session_access WHERE subject = {subject:String} AND role IN ('owner', 'player', 'importer')" },
       { column = "kind", provider = "pg", grants = "SELECT kind FROM insert_kinds WHERE subject = {subject:String}" },
     ]
-
-    # last: the Secret's properties (kafka.existingSecret) are added after these at start
-    [kafka.properties]
-    {{- range $k, $v := .Values.kafka.properties }}
-    {{ $k | quote }} = {{ toString $v | quote }}
-    {{- end }}
