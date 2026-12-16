@@ -7,13 +7,15 @@
 [databases.clickhouse]
 engine = "clickhouse"
 schema = ["db/clickhouse/schema"]
-migrations = "db/clickhouse/migrations"
+# Legacy migrations are immutable and require Keeper. The native baseline
+# adopts the same session_events table without running legacy DDL.
+migrations = "db/clickhouse/native"
 url = "${DIRIGENT_CLICKHOUSE_URL}"
 schemas = ["dirigent", "chlive_snapshots"]
 # chlive's snapshots come and go while it runs: the database is ours, its tables are chlive's
 exclude = ["table:chlive_snapshots.*"]
 default_database = "dirigent"
-history_table = "dirigent_migrations.history"
+history_table = "dirigent_native_migrations.history"
 
 [databases.postgres]
 engine = "postgres"

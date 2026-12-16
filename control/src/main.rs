@@ -3056,6 +3056,8 @@ mod e2e {
             clickhouse_url: std::env::var("DIRIGENT_CLICKHOUSE_URL").ok(),
             clickhouse_user: "dirigent_control".into(),
             clickhouse_password: "dirigent_control".into(),
+            journal_url: std::env::var("DIRIGENT_JOURNAL_URL").ok(),
+            journal_token: std::env::var("DIRIGENT_JOURNAL_TOKEN").ok(),
             kopia_token: None,
             kopia_token_secret: None,
             kopia_state: None,
@@ -3850,7 +3852,7 @@ mod e2e {
         );
     }
 
-    /// A row of `session`'s log, put straight into the stack's ClickHouse (as the sink would).
+    /// A row of `session`'s log, put straight into the stack's ClickHouse (as the journal flusher would).
     async fn event_row(session: Uuid) {
         let url = std::env::var("DIRIGENT_CLICKHOUSE_URL").unwrap();
         let sql = format!(
