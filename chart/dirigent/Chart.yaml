@@ -1,6 +1,6 @@
 apiVersion: v2
 name: dirigent
-description: Headless coding agents (players) in KubeVirt VMs, directed through a control plane, over chlive
+description: Headless coding agents in KubeVirt VMs and on outbound workers, directed through a control plane over chlive
 type: application
-version: 0.1.26
-appVersion: 0.1.26
+version: 0.2.0
+appVersion: 0.2.0
