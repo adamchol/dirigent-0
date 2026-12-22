@@ -99,5 +99,5 @@ Kubernetes](operating/installing.md)) and given you its address, say `https://di
 - [Concepts](concepts.md), to know what a session, a player and the log are.
 - [Sessions](guides/sessions.md) and [The agent](guides/agent.md), for working with sessions.
 - [Dirigents](guides/dirigents.md), to have an agent direct your sessions.
-- [Hosts](guides/hosts.md), to run sessions on your own machines.
+- [Workers](guides/hosts.md), to run sessions on your own machines.
 - [Importing](guides/importing.md), to continue a Claude Code or Codex session here.

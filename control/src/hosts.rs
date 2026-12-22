@@ -1,279 +1,153 @@
-//! Hosts: machines of users' that run players for their sessions (`dirigent host`), each
-//! connected to control by a `Players.Host` call it holds, as its user. What's connected is all
-//! control knows of them, kept here while it is: nothing of a host is stored. A session its
-//! owner placed on a host is started there, through the host's [`Runner`].
-
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
+//! Live worker connections. Identity and drain policy are in Postgres; a connection is
+//! replaceable and never owns its players' leases.
 use dirigent_protocol::control::pb;
-use dirigent_protocol::control::Resources;
-use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::runner::Runner;
-
-/// How long a host has to say it started a player.
-const START_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The hosts connected now, by their user and name.
 #[derive(Default)]
 pub struct Hosts {
-    hosts: std::sync::Mutex<HashMap<(String, String), Arc<Host>>>,
-    connections: AtomicU64,
+    live: Mutex<HashMap<Uuid, Arc<Host>>>,
+    /// Serialize selection through reservation, never through an RPC to a machine.
+    pub admission: tokio::sync::Mutex<()>,
 }
 
-/// A connected host.
 pub struct Host {
-    /// `host:<user>/<name>`, in the leases of the players it started.
-    id: String,
-    pub owner: String,
+    pub id: Uuid,
     pub hello: pb::Hello,
-    /// This connection's, among the host's.
-    conn: u64,
+    workspaces: Mutex<HashSet<String>>,
     tx: mpsc::Sender<Result<pb::ToHost, Status>>,
-    /// Starts it's been asked for, by player, until it answers.
-    starting: std::sync::Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
-    /// The players it started, while it's connected.
-    pub running: AtomicU64,
-}
-
-/// A host as the API lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Info {
-    pub name: String,
-    pub os: String,
-    pub arch: String,
-    pub cpus: u32,
-    pub memory: u32,
-    pub labels: Vec<String>,
-    pub slots: u32,
-    pub version: String,
-    /// The players it started since it connected.
-    pub started: u64,
+    starting: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    pub close: watch::Sender<bool>,
 }
 
 impl Hosts {
-    /// `owner`'s host saying `hello`, now connected, talking to control through `tx`: in place
-    /// of one of the same name.
     pub fn connect(
         &self,
-        owner: &str,
-        hello: pb::Hello,
+        id: Uuid,
+        mut hello: pb::Hello,
         tx: mpsc::Sender<Result<pb::ToHost, Status>>,
     ) -> Arc<Host> {
         let host = Arc::new(Host {
-            id: format!("host:{owner}/{}", hello.name),
-            owner: owner.into(),
-            conn: self.connections.fetch_add(1, Ordering::Relaxed),
+            id,
+            workspaces: Mutex::new(hello.sessions.drain(..).collect()),
             hello,
             tx,
             starting: Default::default(),
-            running: AtomicU64::new(0),
+            close: watch::channel(false).0,
         });
-        let key = (owner.to_string(), host.hello.name.clone());
-        self.hosts.lock().unwrap().insert(key, host.clone());
+        if let Some(old) = self.live.lock().unwrap().insert(id, host.clone()) {
+            old.end();
+        }
         host
     }
 
-    /// `host`'s connection ended: it's gone, unless another took its place.
-    pub fn disconnect(&self, host: &Host) {
-        let mut hosts = self.hosts.lock().unwrap();
-        let key = (host.owner.clone(), host.hello.name.clone());
-        if hosts.get(&key).is_some_and(|h| h.conn == host.conn) {
-            hosts.remove(&key);
+    pub fn disconnect(&self, host: &Arc<Host>) {
+        let mut live = self.live.lock().unwrap();
+        if live.get(&host.id).is_some_and(|h| Arc::ptr_eq(h, host)) {
+            live.remove(&host.id);
         }
+        host.end();
     }
 
-    /// `owner`'s host `name`, if it's connected.
-    pub fn get(&self, owner: &str, name: &str) -> Option<Arc<Host>> {
-        let key = (owner.to_string(), name.to_string());
-        self.hosts.lock().unwrap().get(&key).cloned()
+    pub fn get(&self, id: Uuid) -> Option<Arc<Host>> {
+        self.live.lock().unwrap().get(&id).cloned()
     }
 
-    /// `owner`'s hosts, by name.
-    pub fn of(&self, owner: &str) -> Vec<Info> {
-        let hosts = self.hosts.lock().unwrap();
-        let mut found: Vec<Info> = hosts
-            .values()
-            .filter(|h| h.owner == owner)
-            .map(|h| h.info())
-            .collect();
-        found.sort_by(|a, b| a.name.cmp(&b.name));
-        found
-    }
-
-    /// `session` is gone: every host that has its workspace removes it (a host ignores the
-    /// sessions it doesn't have).
     pub async fn forget(&self, session: Uuid) {
-        let hosts: Vec<Arc<Host>> = self.hosts.lock().unwrap().values().cloned().collect();
+        let hosts: Vec<_> = self.live.lock().unwrap().values().cloned().collect();
         for host in hosts {
-            let _ = host.forget(session).await;
+            if host.has_workspace(session) {
+                let _ = host.forget(session).await;
+            }
         }
     }
 }
 
 impl Host {
-    pub fn info(&self) -> Info {
-        let h = &self.hello;
-        Info {
-            name: h.name.clone(),
-            os: h.os.clone(),
-            arch: h.arch.clone(),
-            cpus: h.cpus,
-            memory: h.memory,
-            labels: h.labels.clone(),
-            slots: h.slots,
-            version: h.version.clone(),
-            started: self.running.load(Ordering::Relaxed),
-        }
+    fn end(&self) {
+        self.close.send_replace(true);
+        self.starting.lock().unwrap().clear();
     }
 
-    /// The host's answer to starting `player`.
     pub fn answered(&self, player: &str, outcome: Result<(), String>) {
         if let Some(waiting) = self.starting.lock().unwrap().remove(player) {
             let _ = waiting.send(outcome);
         }
     }
 
-    async fn send(&self, msg: pb::to_host::Msg) -> anyhow::Result<()> {
+    fn send(&self, msg: pb::to_host::Msg) -> anyhow::Result<()> {
+        anyhow::ensure!(!*self.close.borrow(), "worker disconnected");
         self.tx
-            .send(Ok(pb::ToHost { msg: Some(msg) }))
-            .await
-            .map_err(|_| anyhow::anyhow!("the host {} went", self.hello.name))
-    }
-}
-
-#[async_trait::async_trait]
-impl Runner for Host {
-    fn id(&self) -> &str {
-        &self.id
+            .try_send(Ok(pb::ToHost { msg: Some(msg) }))
+            .map_err(|_| anyhow::anyhow!("worker unavailable"))
     }
 
-    async fn start(
-        &self,
-        session: Uuid,
-        player: &str,
-        epoch: i64,
-        token: &str,
-        _system: Option<&str>,
-        _machine: Resources,
-    ) -> anyhow::Result<()> {
-        let (answer, answered) = oneshot::channel();
-        self.starting
-            .lock()
-            .unwrap()
-            .insert(player.to_string(), answer);
-        let start = pb::Start {
-            session: session.to_string(),
-            player: player.into(),
-            epoch,
-            token: token.into(),
-        };
-        self.send(pb::to_host::Msg::Start(start)).await?;
-        let name = &self.hello.name;
-        match tokio::time::timeout(START_TIMEOUT, answered).await {
-            Ok(Ok(Ok(()))) => {
-                self.running.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Ok(Ok(Err(why))) => anyhow::bail!("the host {name} couldn't start it: {why}"),
-            Ok(Err(_)) => anyhow::bail!("the host {name} went"),
-            Err(_) => {
-                self.starting.lock().unwrap().remove(player);
-                anyhow::bail!("the host {name} didn't start it in time")
+    pub fn has_workspace(&self, id: Uuid) -> bool {
+        self.workspaces.lock().unwrap().contains(&id.to_string())
+    }
+
+    pub async fn start(&self, start: pb::Start) -> anyhow::Result<()> {
+        let session = start.session.clone();
+        let player = start.player.clone();
+        let (tx, rx) = oneshot::channel();
+        self.starting.lock().unwrap().insert(player.clone(), tx);
+        let result = async {
+            self.send(pb::to_host::Msg::Start(start))?;
+            match tokio::time::timeout(Duration::from_secs(30), rx).await {
+                Ok(Ok(Ok(()))) => {
+                    self.workspaces.lock().unwrap().insert(session);
+                    Ok(())
+                }
+                Ok(Ok(Err(e))) => anyhow::bail!("{}: {e}", self.hello.name),
+                Ok(Err(_)) => anyhow::bail!("worker disconnected"),
+                Err(_) => anyhow::bail!("worker didn't respond in time"),
             }
         }
+        .await;
+        self.starting.lock().unwrap().remove(&player);
+        result
     }
 
-    async fn forget(&self, session: Uuid) -> anyhow::Result<()> {
-        let forget = pb::Forget {
+    pub async fn forget(&self, session: Uuid) -> anyhow::Result<()> {
+        self.workspaces.lock().unwrap().remove(&session.to_string());
+        let msg = pb::to_host::Msg::Forget(pb::Forget {
             session: session.to_string(),
-        };
-        self.send(pb::to_host::Msg::Forget(forget)).await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            self.tx.send(Ok(pb::ToHost { msg: Some(msg) })),
+        )
+        .await?
+        .map_err(|_| anyhow::anyhow!("worker disconnected"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hello(name: &str) -> pb::Hello {
-        pb::Hello {
-            name: name.into(),
-            os: "macos".into(),
-            arch: "aarch64".into(),
-            cpus: 10,
-            memory: 32,
-            slots: 2,
-            ..Default::default()
-        }
-    }
-
     #[tokio::test]
-    async fn a_host_is_its_users_and_the_last_to_connect_by_its_name() {
-        let hosts = Hosts::default();
-        let (tx, _rx) = mpsc::channel(4);
-        let first = hosts.connect("user:a", hello("mac"), tx.clone());
-        assert_eq!(first.id(), "host:user:a/mac");
-        hosts.connect("user:b", hello("mac"), tx.clone());
-        assert_eq!(hosts.of("user:a").len(), 1);
-        assert!(hosts.get("user:a", "mac").is_some() && hosts.get("user:a", "pc").is_none());
-        // another connection by the same name takes its place, and the first leaving doesn't
-        // take the second with it
-        let second = hosts.connect("user:a", hello("mac"), tx);
-        hosts.disconnect(&first);
-        assert!(hosts.get("user:a", "mac").is_some());
-        hosts.disconnect(&second);
-        assert!(hosts.get("user:a", "mac").is_none());
-        assert_eq!(hosts.of("user:b")[0].name, "mac");
-    }
-
-    #[tokio::test]
-    async fn a_start_is_what_the_host_answers() {
+    async fn replacing_a_connection_fails_pending_starts_but_not_its_successor() {
         let hosts = Hosts::default();
         let (tx, mut rx) = mpsc::channel(4);
-        let host = hosts.connect("user:a", hello("mac"), tx);
-        let s = Uuid::new_v4();
-        let answering = {
-            let host = host.clone();
-            tokio::spawn(async move {
-                let Some(Ok(pb::ToHost {
-                    msg: Some(pb::to_host::Msg::Start(start)),
-                })) = rx.recv().await
-                else {
-                    panic!("no Start");
-                };
-                assert_eq!((start.epoch, start.token.as_str()), (3, "t"));
-                host.answered(&start.player, Err("full".into()));
-                rx
-            })
-        };
-        let machine = Resources {
-            cpu: 1,
-            memory: 1,
-            disk: 1,
-        };
-        let failed = host.start(s, "p", 3, "t", None, machine).await;
-        assert!(failed.unwrap_err().to_string().contains("full"));
-        let mut rx = answering.await.unwrap();
-        let answering = {
-            let host = host.clone();
-            tokio::spawn(async move {
-                if let Some(Ok(pb::ToHost {
-                    msg: Some(pb::to_host::Msg::Start(start)),
-                })) = rx.recv().await
-                {
-                    host.answered(&start.player, Ok(()));
-                }
-            })
-        };
-        host.start(s, "q", 4, "t", None, machine).await.unwrap();
-        answering.await.unwrap();
-        assert_eq!(host.info().started, 1);
+        let id = Uuid::new_v4();
+        let first = hosts.connect(id, pb::Hello::default(), tx.clone());
+        let old = first.clone();
+        let pending = tokio::spawn(async move { old.start(pb::Start::default()).await });
+        rx.recv().await.unwrap().unwrap();
+        let next = hosts.connect(id, pb::Hello::default(), tx);
+        hosts.disconnect(&first);
+        assert!(pending.await.unwrap().is_err());
+        assert!(Arc::ptr_eq(&hosts.get(id).unwrap(), &next));
+        let (answer, _) = tokio::join!(next.start(pb::Start::default()), async {
+            rx.recv().await.unwrap().unwrap();
+            next.answered("", Err("full".into()));
+        });
+        assert!(answer.unwrap_err().to_string().contains("full"));
     }
 }

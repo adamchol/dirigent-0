@@ -20,7 +20,6 @@ import {
   PencilIcon,
   PlayIcon,
   PlusIcon,
-  ServerIcon,
   SquareIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -42,25 +41,20 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Environment } from "./Workers.tsx";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 import * as api from "./api.ts";
-import type { Host, Machines, Me, ModelSettings, Part, Resources, SessionInfo, Settings } from "./api.ts";
+import type { Machines, Me, ModelSettings, Part, Resources, SessionInfo, Settings } from "./api.ts";
 import { RepoAccess } from "./GitHub.tsx";
 import { MachineFields } from "./MachineDialog.tsx";
 import * as machine from "./machine.ts";
@@ -137,44 +131,6 @@ function act(what: string, f: () => Promise<void>, changed: () => void) {
     }
     changed();
   };
-}
-
-/** Where the session runs, its owner's to change while it's idle: the cluster, or one of their
- * hosts connected now (and the one it's on, if that's away). Its next player starts there. */
-function RunsOnItems(props: { info: SessionInfo; who: api.Who; changed: () => void }) {
-  const [hosts, setHosts] = useState<Host[] | null>(null);
-  useEffect(() => {
-    api.environments(props.who).then(
-      (e) => setHosts(e.hosts),
-      () => setHosts([]),
-    );
-  }, [props.who]);
-  const on = props.info.environment ?? "";
-  const names = (hosts ?? []).map((h) => h.name);
-  const away = on && hosts && !names.includes(on);
-  return (
-    <DropdownMenuSub>
-      <DropdownMenuSubTrigger>
-        <ServerIcon /> Runs on
-      </DropdownMenuSubTrigger>
-      <DropdownMenuSubContent>
-        <DropdownMenuRadioGroup
-          value={on}
-          onValueChange={(v: string) =>
-            act("Not moved", () => api.placeOn(props.who, props.info.id, v || null), props.changed)()
-          }
-        >
-          <DropdownMenuRadioItem value="">The cluster</DropdownMenuRadioItem>
-          {(hosts ?? []).map((h) => (
-            <DropdownMenuRadioItem key={h.name} value={h.name}>
-              {api.hostLine(h)}
-            </DropdownMenuRadioItem>
-          ))}
-          {away && <DropdownMenuRadioItem value={on}>{on} (not connected)</DropdownMenuRadioItem>}
-        </DropdownMenuRadioGroup>
-      </DropdownMenuSubContent>
-    </DropdownMenuSub>
-  );
 }
 
 /** Archiving the session, or unarchiving it, and deleting it once it's archived (`remove`): its
@@ -287,7 +243,6 @@ export function SessionMenu(props: {
             <DropdownMenuItem onClick={() => navigator.clipboard.writeText(props.id).then(() => toast.success("Session ID copied"))}>
               <CopyIcon /> Copy ID
             </DropdownMenuItem>
-            {owner && info && idle && <RunsOnItems info={info} who={who} changed={changed} />}
             {owner && info && idle && <ArchiveItems info={info} who={who} changed={changed} remove={props.remove} />}
           </DropdownMenuGroup>
           {owner && !idle && (
@@ -533,9 +488,10 @@ export function NewSession(props: {
   const [busy, setBusy] = useState(false);
   const [machines, setMachines] = useState<Machines | null>(null);
   const [showMachine, setShowMachine] = useState(false);
-  // the user's hosts connected now, and the one it's to run on ("": the cluster)
-  const [hosts, setHosts] = useState<Host[]>([]);
-  const [host, setHost] = useState("");
+  const [env, setEnv] = useState<api.Environments>();
+  const [placement, setPlacement] = useState<api.Placement>({});
+  const native = placement.execution?.runtime === "native";
+  const directory = placement.execution?.directory;
   // as typed, until it's changed: the default one
   const [typed, setTyped] = useState<Record<keyof Resources, string> | null>(null);
   const { who } = props;
@@ -544,10 +500,12 @@ export function NewSession(props: {
     if (!props.open) return;
     setTyped(null);
     api.machines(who).then(setMachines, () => setMachines(null));
-    api.environments(who).then(
-      (e) => setHosts(e.hosts),
-      () => setHosts([]),
-    );
+    setPlacement({});
+    setEnv(undefined);
+    api.environments(who).then(e => {
+      setEnv(e);
+      if (!e.cluster && api.placements(e).some(o => o.value === "container:")) setPlacement({ execution: { runtime: "container" } });
+    }, () => toast.error("Could not load workers"));
   }, [props.open, who]);
   const dflt = machines ? machine.defaults(machines, props.settings) : null;
   const shown = (part: keyof Resources) => typed?.[part] ?? String(dflt?.[part] ?? "");
@@ -559,8 +517,10 @@ export function NewSession(props: {
     e.preventDefault();
     const id = crypto.randomUUID();
     const source =
-      part === "coder" && git.trim() ? { git: { url: git.trim(), ...(ref.trim() ? { ref: ref.trim() } : {}) } } : null;
-    const wrong = chosen && machines && machine.wrong(chosen, machines.limits);
+      part === "coder" && !directory && git.trim() ? { git: { url: git.trim(), ...(ref.trim() ? { ref: ref.trim() } : {}) } } : null;
+    if (directory && !directory.startsWith("/")) return toast.error("Use an absolute directory path");
+    if (start && env && !env.cluster && !placement.execution) return toast.error("Choose an available environment");
+    const wrong = !native && chosen && machines && machine.wrong(chosen, machines.limits);
     if (wrong) {
       setShowMachine(true);
       toast.error("Not that machine", { description: wrong });
@@ -572,9 +532,9 @@ export function NewSession(props: {
       await api.put(
         props.who,
         id,
-        { ...settings, source, part, ...(resources && !host ? { resources } : {}) },
+        { ...settings, source, part, ...(resources && !native ? { resources } : {}) },
         start,
-        host || null,
+        placement,
       );
       props.setOpen(false);
       props.made(id);
@@ -587,11 +547,11 @@ export function NewSession(props: {
 
   return (
     <Dialog open={props.open} onOpenChange={props.setOpen}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain sm:max-w-lg">
         <form onSubmit={submit} className="flex flex-col gap-6">
           <DialogHeader>
             <DialogTitle>New session</DialogTitle>
-            <DialogDescription>Yours, {props.who.user}: a player runs it in its own VM.</DialogDescription>
+            <DialogDescription className="sr-only">Choose a role, workspace, environment and model.</DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <ToggleGroup
@@ -613,8 +573,9 @@ export function NewSession(props: {
                 <span className="text-xs font-normal text-muted-foreground">Directs your sessions</span>
               </ToggleGroupItem>
             </ToggleGroup>
+            {env && <Environment creating env={env} value={placement} change={setPlacement} />}
             <AnimatePresence initial={false}>
-              {part === "coder" && (
+              {part === "coder" && !directory && (
                 <motion.div
                   initial={{ height: 0, opacity: 0 }}
                   animate={{ height: "auto", opacity: 1 }}
@@ -657,30 +618,7 @@ export function NewSession(props: {
               onChange={setSettings}
               connect={props.connect}
             />
-            {hosts.length > 0 && (
-              <Field>
-                <FieldLabel>Runs on</FieldLabel>
-                <Select
-                  items={[{ value: "", label: "The cluster" }, ...hosts.map((h) => ({ value: h.name, label: api.hostLine(h) }))]}
-                  value={host}
-                  onValueChange={(v) => setHost((v as string | null) ?? "")}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">The cluster</SelectItem>
-                    {hosts.map((h) => (
-                      <SelectItem key={h.name} value={h.name}>
-                        {api.hostLine(h)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <FieldDescription>Your machines running `dirigent host`, connected now.</FieldDescription>
-              </Field>
-            )}
-            {!host && chosen && dflt && machines && (
+            {!native && chosen && dflt && machines && (
               <div className="flex flex-col">
                 <button
                   type="button"

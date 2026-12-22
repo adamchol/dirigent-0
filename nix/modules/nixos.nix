@@ -1,6 +1,4 @@
-# `dirigent host` on NixOS: a systemd system unit, started at boot, running as `user` (never
-# root), its sessions under that user's ~/dirigent (or `roots`). It signs in with the user's own
-# credentials: `dirigent login` as them (~/.config/dirigent/credentials.json), renewed in place.
+# An outbound worker under a dedicated account. The identity stays in the user's home.
 { self }:
 {
   config,
@@ -9,11 +7,11 @@
   ...
 }:
 let
-  cfg = config.services.dirigent-host;
+  cfg = config.services.dirigent-worker;
   host = import ./host.nix { inherit lib pkgs self; };
 in
 {
-  options.services.dirigent-host = host.options // {
+  options.services.dirigent-worker = host.options // {
     user = lib.mkOption {
       type = lib.types.str;
       example = "adam";
@@ -22,9 +20,15 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.etc."dirigent/host.toml".source = host.config cfg;
-    systemd.services.dirigent-host = {
-      description = "dirigent host: runs players for your sessions";
+    assertions = [
+      {
+        assertion = cfg.user != "root";
+        message = "Choose an unprivileged account for dirigent-worker.";
+      }
+    ];
+    environment.etc."dirigent/worker.toml".source = host.config cfg;
+    systemd.services.dirigent-worker = {
+      description = "dirigent worker: runs players for your sessions";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
@@ -36,12 +40,12 @@ in
             "/run/current-system/sw/bin"
           ]
         );
-        DIRIGENT_HOST_CONFIG = "/etc/dirigent/host.toml";
+        DIRIGENT_WORKER_CONFIG = "/etc/dirigent/worker.toml";
       };
       serviceConfig = {
         # its HOME is the user's: their credentials, and ~/dirigent
         User = cfg.user;
-        ExecStart = "${lib.getExe cfg.package} host run";
+        ExecStart = "${lib.getExe cfg.package} worker run";
         Restart = "always";
         RestartSec = 5;
         # players outlive the daemon: they hold their sessions' leases

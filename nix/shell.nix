@@ -393,6 +393,8 @@ in
       description = "Push the chart's images and the chart to a registry (ghcr.io/adamchol): push-images [--registry R] TAG [TAG…], logged in with `skopeo login` and `helm registry login`; see nix/push-images.sh";
       runtimeInputs = [
         skopeo
+        pkgs.regctl
+        pkgs.jq
         pkgs.kubernetes-helm
       ];
       text = ''exec bash ${./push-images.sh} "$@"'';

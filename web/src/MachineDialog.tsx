@@ -103,10 +103,10 @@ export function MachineForm(props: { info: SessionInfo; who: Who; changed: () =>
         />
       ) : failed ? <p role="alert">Could not load machine limits.</p> : <Spinner />}
       <PopoverDescription className="text-xs">
-        {active ? "After this turn, the session moves with its checkpointed workspace." : "Changes apply on the next start."} Disk size can only increase.
+        {active ? "Resizes after this turn." : "Changes apply on the next start."} Disk size can only increase.
       </PopoverDescription>
       <Button type="submit" size="sm" className="self-end" disabled={busy || same || !machines}>
-        {busy && <Spinner />} {active ? "Move" : "Change"}
+        {busy && <Spinner />} Resize
       </Button>
     </form>
   );

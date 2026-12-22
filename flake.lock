@@ -20,17 +20,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1797435609,
-        "narHash": "sha256-7nrooaRxqX76jZTmsrCZ3RBIhtDY6R/SyUyD5rQccE0=",
+        "lastModified": 1797691308,
+        "narHash": "sha256-Du088MSFAXMOzxqB8Dgk/KUVdYmKhJFFZCk/i20PYlY=",
         "ref": "native-ingestion",
-        "rev": "e09d71b71f93885af8ac6a776da7339cd59cea64",
-        "revCount": 146,
+        "rev": "bdf7be845eb2bf38376786bc96c0d26ac5cb86d4",
+        "revCount": 147,
         "type": "git",
         "url": "https://github.com/dialohq/chlive"
       },
       "original": {
         "ref": "native-ingestion",
-        "rev": "e09d71b71f93885af8ac6a776da7339cd59cea64",
+        "rev": "bdf7be845eb2bf38376786bc96c0d26ac5cb86d4",
         "type": "git",
         "url": "https://github.com/dialohq/chlive"
       }

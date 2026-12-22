@@ -1,8 +1,8 @@
-//! `dirigent host install|uninstall`: the host as your service, started with your session and
+//! `dirigent worker up|down`: the host as your service, started with your session and
 //! again when it stops: a launchd agent on macOS (in your login session, where Xcode's signing
 //! keychain and the Simulator are; a locked screen doesn't stop it, logging out does), a systemd
 //! user unit on Linux (lingering, so it runs from boot). Never root: the host and its players are
-//! yours, with your credentials (`~/.config/dirigent/credentials.json`). Players outlive the
+//! yours. The worker uses its own credential (`~/.config/dirigent/worker.json`). Players outlive the
 //! daemon (each holds its session's lease), so the services stop only the daemon itself.
 
 use std::path::{Path, PathBuf};
@@ -10,9 +10,9 @@ use std::process::Stdio;
 
 use anyhow::Context;
 
-/// The agent's label (`dirigent host install`'s; home-manager's and Homebrew's have their own).
+/// The agent's label (`dirigent worker up`'s; home-manager's and Homebrew's have their own).
 pub const LABEL: &str = "dev.dirigent.host";
-pub const UNIT: &str = "dirigent-host.service";
+pub const UNIT: &str = "dirigent-worker.service";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -28,7 +28,7 @@ pub fn os() -> anyhow::Result<Os> {
     }
 }
 
-/// What the service runs: this binary, `host run`, with `env`.
+/// What the service runs: this binary, `worker run`, with `env`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Run {
     exe: PathBuf,
@@ -45,7 +45,7 @@ fn file(os: Os) -> anyhow::Result<PathBuf> {
 
 /// The agent's log (on Linux, the journal's).
 fn log() -> anyhow::Result<PathBuf> {
-    Ok(home()?.join("Library/Logs/dirigent-host.log"))
+    Ok(home()?.join("Library/Logs/dirigent-worker.log"))
 }
 
 /// A launchd agent's property list.
@@ -73,7 +73,7 @@ fn plist(run: &Run, log: &Path) -> String {
          </dict>\n</plist>\n",
         label = string(LABEL),
         exe = string(&run.exe.to_string_lossy()),
-        host = string("host"),
+        host = string("worker"),
         run = string("run"),
         env = env.join("\n"),
         log = string(&log.to_string_lossy()),
@@ -89,12 +89,12 @@ fn unit(run: &Run) -> String {
         .collect();
     format!(
         "[Unit]\n\
-         Description=dirigent host: runs players for your sessions\n\
+         Description=dirigent worker: runs players for your sessions\n\
          Wants=network-online.target\n\
          After=network-online.target\n\
          \n\
          [Service]\n\
-         ExecStart={exe} host run\n\
+         ExecStart={exe} worker run\n\
          {env}\
          Restart=always\n\
          RestartSec=5\n\
@@ -185,10 +185,15 @@ pub async fn install() -> anyhow::Result<()> {
     let file = file(os)?;
     let run = Run {
         exe: exe()?,
-        env: vec![(
-            "PATH".to_string(),
-            std::env::var("PATH").unwrap_or_default(),
-        )],
+        env: [
+            "PATH",
+            "XDG_CONFIG_HOME",
+            "DIRIGENT_WORKER_CONFIG",
+            "DIRIGENT_CREDENTIALS",
+        ]
+        .into_iter()
+        .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
+        .collect(),
     };
     let text = match os {
         Os::Macos => plist(&run, &log()?),
@@ -285,16 +290,19 @@ mod tests {
 
     #[test]
     fn a_launchd_agent_runs_the_host_and_leaves_its_players() {
-        let text = plist(&run(), Path::new("/Users/a/Library/Logs/dirigent-host.log"));
+        let text = plist(
+            &run(),
+            Path::new("/Users/a/Library/Logs/dirigent-worker.log"),
+        );
         assert!(text.contains("<key>Label</key><string>dev.dirigent.host</string>"));
         assert!(text.contains(
-            "<array><string>/opt/homebrew/bin/dirigent</string><string>host</string>\
+            "<array><string>/opt/homebrew/bin/dirigent</string><string>worker</string>\
              <string>run</string></array>"
         ));
         assert!(text.contains("<key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string>"));
         assert!(text.contains("<key>AbandonProcessGroup</key><true/>"));
         assert!(text.contains(
-            "<key>StandardOutPath</key><string>/Users/a/Library/Logs/dirigent-host.log</string>"
+            "<key>StandardOutPath</key><string>/Users/a/Library/Logs/dirigent-worker.log</string>"
         ));
         // the user's own: no other user, no session made for it
         assert!(!text.contains("UserName") && !text.contains("SessionCreate"));
@@ -303,7 +311,7 @@ mod tests {
     #[test]
     fn a_systemd_user_unit_runs_the_host_and_leaves_its_players() {
         let text = unit(&run());
-        assert!(text.contains("ExecStart=/opt/homebrew/bin/dirigent host run\n"));
+        assert!(text.contains("ExecStart=/opt/homebrew/bin/dirigent worker run\n"));
         assert!(text.contains("Environment=PATH=/opt/homebrew/bin:/usr/bin\n"));
         assert!(text.contains("KillMode=process\n") && text.contains("WantedBy=default.target"));
         assert!(!text.contains("User="));

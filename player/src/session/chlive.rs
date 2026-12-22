@@ -508,7 +508,20 @@ mod e2e {
 
         async fn send(&self, event: Event) {
             let row = EventRow::new(&self.session, new_id(), &event);
-            self.client.insert(EVENTS, [row]).await.unwrap();
+            // As with the player's grant, the new owner's grant crosses CDC
+            // asynchronously. Retry only an explicit refusal, with the same row ID.
+            let started = Instant::now();
+            loop {
+                match self.client.insert(EVENTS, [row.clone()]).await {
+                    Err(e) if e.code == "INVALID_INSERT" && started.elapsed() < GRANT_WAIT => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    result => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
         }
 
         async fn say(&self, text: &str) {
@@ -1384,7 +1397,7 @@ mod e2e {
         let config = tmp.path().join("host.toml");
         let host_toml = format!(
             "name = {name:?}\nchlive = {:?}\nplayers = {:?}\nroots = [{:?}]\nslots = 1\n\
-             player_args = [\"--mock\"]\n",
+             native = true\nno_container = true\nplayer_args = [\"--mock\"]\n",
             stack.chlive,
             stack.control_ws,
             roots.display().to_string(),
@@ -1394,7 +1407,7 @@ mod e2e {
             env!("CARGO_MANIFEST_DIR"),
             "/../target/debug/dirigent"
         ))
-        .args(["host", "run"])
+        .args(["worker", "up", "--foreground"])
         .env("DIRIGENT_CREDENTIALS", &creds)
         .env("DIRIGENT_HOST_CONFIG", &config)
         .stdout(std::process::Stdio::null())
@@ -1404,7 +1417,7 @@ mod e2e {
         .expect("the CLI (`e2e` builds it)");
         // connected, it's one of the user's environments
         let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
+        let worker = loop {
             let listed: serde_json::Value = api(&stack, reqwest::Method::GET, "/environments")
                 .send()
                 .await
@@ -1412,28 +1425,58 @@ mod e2e {
                 .json()
                 .await
                 .unwrap();
-            let hosts = listed["hosts"].as_array().cloned().unwrap_or_default();
-            if hosts.iter().any(|h| h["name"] == name.as_str()) {
-                break;
+            let hosts = listed["workers"].as_array().cloned().unwrap_or_default();
+            if let Some(h) = hosts
+                .iter()
+                .find(|h| h["name"] == name.as_str() && h["online"] == true)
+            {
+                break h["id"].as_str().unwrap().to_string();
             }
             assert!(
                 Instant::now() < deadline,
                 "the host never connected: {listed}"
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        };
 
         let session = new_session(&stack).await;
+        // player_detached is published before the lease stream closes. Placement
+        // changes require the lease itself to be gone.
+        let idle = || async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let info: serde_json::Value = api(
+                        &stack,
+                        reqwest::Method::GET,
+                        &format!("/sessions/{session}"),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                    if info["player"].is_null() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("lease not released");
+        };
         let place = |host: Option<&str>| {
             api(
                 &stack,
                 reqwest::Method::PUT,
                 &format!("/sessions/{session}/environment"),
             )
-            .json(&serde_json::json!({ "host": host }))
+            .json(&serde_json::json!({ "host": host, "execution":host.map(|_|serde_json::json!({"runtime":"native"})) }))
             .send()
         };
-        assert!(place(Some(&name)).await.unwrap().status().is_success());
+        assert!(place(Some(&worker)).await.unwrap().status().is_success());
         let start = || {
             api(
                 &stack,
@@ -1464,6 +1507,7 @@ mod e2e {
             r.iter().any(|r| r.kind == "player_detached")
         })
         .await;
+        idle().await;
         assert!(place(None).await.unwrap().status().is_success());
         user.say("!cat notes.txt && echo from the cluster > notes.txt")
             .await;
@@ -1508,7 +1552,8 @@ mod e2e {
             r.iter().filter(|r| r.kind == "player_detached").count() == 2
         })
         .await;
-        assert!(place(Some(&name)).await.unwrap().status().is_success());
+        idle().await;
+        assert!(place(Some(&worker)).await.unwrap().status().is_success());
         user.say("!cat notes.txt").await;
         assert!(start().await.unwrap().status().is_success());
         let log = log_until(&stack, &session, |r| turns_ended(r) == 3).await;

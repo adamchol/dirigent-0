@@ -1,226 +1,94 @@
-# Hosts
+# Workers
 
-A **host** is a machine of yours that runs your sessions: a laptop, a workstation, a server, a Mac
-for iOS work. You run `dirigent host` on it; it connects to dirigent as you, and runs a player for
-each session you place on it, in a directory of its own. The session works there with the host's
-tools, and moves back to the cluster (or to another host) with its conversation and files.
+A worker runs sessions on a computer you choose. It makes outbound connections only; it doesn't need Kubernetes, an inbound port or access to the databases. The built-in cluster runner remains available. A worker runs **containers by default**. Native execution is a separate, explicit opt-in.
 
-Hosts are listed while they're connected, and nothing about them is stored: a host that's off is
-simply not there.
+## Connect a machine
 
-## What a host's sessions can do
-
-A host's players run **as the host's user** (the one running `dirigent host`), as ordinary
-processes. The agent's file tools stay inside the session's workspace, but its Bash runs any
-command that user can. Run a host as a user whose files and credentials you're happy for your
-agents to reach, or make a dedicated user for it and run it as them. A host never runs as root.
-
-## Requirements
-
-- The `dirigent` CLI, signed in as you (`dirigent login <url>`).
-- `git` and `bash` on the host's `PATH` (players need them). The service installers keep the
-  `PATH` you install them with.
-- The host must reach three things of the install: its API (`/api`), chlive (`/live`), both
-  through the web's address, and **control's players' service** (gRPC). The last one isn't public
-  by default; the install exposes it one of two ways:
-  - **`hosts.expose: true`** in the chart: it's routed at the web's address, and the host needs only
-    the web's address. Ask your operator (see
-    [Configuration](../operating/configuration.md#hosts)).
-  - **A private address**, for instance control's Service on your tailnet (see [On a
-    tailnet](../operating/installing.md#on-a-tailnet)): put it in the host's config as `players`.
-
-## Installing
-
-A host is always **a user's service**, signed in with that user's own `dirigent login`
-(`~/.config/dirigent/credentials.json`, which it renews in place), and run with `sudo` never:
-
-- **macOS**: a launchd agent, in your login session. That's where Xcode's signing identities (your
-  login keychain) and the Simulator are; a daemon outside it can't use them. A locked screen doesn't
-  stop it; logging out does, and after a restart it's back once you log in: turn on automatic login
-  (System Settings → Users & Groups) to have it back by itself. With FileVault, a restart waits for
-  your password at boot; for planned restarts, `sudo fdesetup authrestart` skips that once.
-- **Linux**: a systemd user unit, lingering, so it runs from boot whether you're logged in or not
-  (`dirigent host install` turns lingering on: `loginctl enable-linger`). On NixOS, the module is a
-  system unit running as the user you name.
-
-### Homebrew (macOS, or Linux with Homebrew)
+Install `dirigent` (Nix, Homebrew or the CLI) and start rootless Podman or Docker. Run as your normal OS account:
 
 ```sh
-brew install adamchol/dirigent/dirigent
-dirigent login https://dirigent.example.com
-brew services start dirigent            # runs `dirigent host run` as a launchd agent
+dirigent worker up --url https://dirigent.example.com
 ```
 
-Its log is `$(brew --prefix)/var/log/dirigent-host.log`.
+The URL is optional. The CLI remembers the server and can enroll using your existing `dirigent login`. Otherwise it asks for the server and prints a pairing code. Paste that code under **Settings → Workers → Pair** in the web app, then verify the account and confirm in your terminal. Only approve machines you trust: a worker and its administrators can access the sessions, files and credentials sent there. Use HTTPS/WSS outside isolated development. Do not expose declared authentication on untrusted networks.
 
-### As a service, from the CLI
+`up` installs and starts a systemd user unit on Linux or a launchd agent in your login session on macOS (with access to Xcode, the Simulator and your keychain). `dirigent worker down` removes this service; players already running hold their own leases. Alternatively run in the foreground:
 
 ```sh
-dirigent host install                   # a launchd agent (macOS) or a systemd user unit (Linux)
-dirigent host status
-dirigent host uninstall
+dirigent worker up --foreground
+dirigent worker up --temporary --once
 ```
 
-| | File | Log |
-|---|---|---|
-| macOS | `~/Library/LaunchAgents/dev.dirigent.host.plist` | `~/Library/Logs/dirigent-host.log` |
-| Linux | `~/.config/systemd/user/dirigent-host.service` | `journalctl --user -u dirigent-host` |
+`--temporary` enrolls afresh without saving a machine credential. The registration expires after about ten minutes disconnected; local files are not wiped. `--once` accepts one session and exits after its player finishes. Both imply foreground. `worker run` is the foreground entry point for service managers. For Homebrew use `brew services start dirigent` **instead of** the CLI installer, after signing in or provisioning an enrollment file.
 
-On macOS, install it from a terminal on the Mac's screen, not over SSH: launchd starts agents in a
-login session.
+## Unattended and shared workers
 
-### What runs, and where: `dirigent host status`
+From a signed-in CLI, make a **one-use file** valid for ten minutes. Transfer it securely to the worker. Never put it in a repository or Nix store.
 
-```
-Service
-  launchd agent dev.dirigent.host (dirigent host install): running, pid 4312
-    file ~/Library/LaunchAgents/dev.dirigent.host.plist
-    log  ~/Library/Logs/dirigent-host.log
-Connection
-  adams-macbook: connected, dirigent 0.1.12+abc1234
-Sessions running here: 1 of 2
-  3f2a…  github.com/you/app  pid 5120, 01:12:03, as adam  ~/dirigent/3f2a…/workspace
-Workspaces kept (no player running)
-  77de…  github.com/you/api  ~/dirigent/77de…
-Last warnings and errors in its log
-  2026-11-15T14:01:55Z  WARN connecting to control at …: …
+```sh
+dirigent worker grant ./enrollment.json
+# On the worker:
+dirigent worker up --enrollment-file ./enrollment.json
 ```
 
-- **Service**: the host's service, whichever installed it (`dirigent host install`, Homebrew,
-  home-manager, NixOS's unit), as launchd or systemd tells it: running or not, its pid, the user it
-  runs as, its last exit code, its file and log. A system daemon an earlier version installed shows
-  too, with how to remove it.
-- **Connection**: whether dirigent has the host connected, under what name.
-- **Sessions running here**: its players (each is a `dirigent __player` process), with their
-  sessions' repositories, and the sessions' directories with no player running.
-- **Last warnings and errors** of its log (the file, or the journal).
+Add `--shared` to `grant` for a worker offered to everyone on this installation. Control requires the enrolling subject in `DIRIGENT_WORKER_ADMINS` (comma-separated full subjects, empty by default). Only trusted operators should have this permission. Shared workers cannot advertise native execution. Use a dedicated unprivileged account, rootless engine, trusted image and an appropriate network policy. A container shares its engine's kernel; it is not a VM.
 
-`--json` gives the same for scripts.
+The credential lives in `worker.json` beside the CLI credentials (0600), not in the service command or player arguments. Control stores only its digest. Sign-out of your personal account does not revoke a worker. `worker list` shows IDs; `worker drain ID` rejects new work without interrupting existing sessions; `worker resume ID` reopens it. `worker revoke ID` invalidates the identity and its player leases. Stop the service and `worker logout` to clear the local credential before re-enrolling. `worker status` inspects local services, players and logs. A disconnected registration is still listed in Settings.
 
-### Nix modules
+## Sessions
 
-| Module | Runs as |
-|---|---|
-| `homeManagerModules.dirigent-host` | You: a launchd agent (macOS) or a systemd user service (Linux) |
-| `nixosModules.dirigent-host` | A systemd system service, as `user` (required), from boot |
+Choose **Environment** when creating a session, or use the machine button in the composer to move an idle managed session. A pinned worker never silently falls back to another machine. Automatic container placement considers compatible platforms, labels, available slots, CPU, memory, disk, local workspaces and cached images. It never schedules a native player. Containers use a plain Linux image with Nix and project tooling from your flake. CPU and memory are engine limits; disk is a scheduling budget with periodic checks of the mounted workspace, not a hard filesystem quota. The writable container layer is disposable.
 
-```nix
-{
-  inputs.dirigent.url = "github:adamchol/dirigent-0";
-  # home-manager:
-  imports = [ inputs.dirigent.homeManagerModules.dirigent-host ];
-  services.dirigent-host = {
-    enable = true;
-    url = "https://dirigent.example.com";
-    roots = [ "~/dirigent" ];
-    slots = 2;
-    labels = [ "xcode" ];
-    environment = "Xcode 26 is installed; simulators with xcrun simctl.";
-    path = with pkgs; [ git bash coreutils gnumake ];
-  };
-}
+Managed workspaces live under `<root>/<session-id>/workspace`. The worker keeps state and logs alongside them and only reuses or forgets session directories marked for that server, account and sharing scope. If you repurpose a worker, choose fresh roots or move the old directories aside. On moves, the file mirror follows the session. Ignored and oversized files do not move via the mirror; a trusted worker can also be configured with a Kopia token file. See [Workspaces](workspaces.md).
+
+A dropped player can reclaim its lease during the grace period. After expiry, control retries a lost worker session when compatible capacity is available. A pinned laptop can sleep and return; recovery waits for that laptop. Explicit stop, normal lease release and archive cancel recovery. This is best effort, not process migration: interrupted commands may have had effects and are not guaranteed to finish. Inspect the log and files before retrying them.
+
+## Native execution
+
+```sh
+# Personal worker, native only, managed workspaces plus any existing project directory
+dirigent worker up --native --no-container --allow-all
+# Or restrict which existing directories can be selected:
+dirigent worker up --native --allow "$HOME/src" --allow "$HOME/work"
 ```
 
-| Option | Type | Default |
-|---|---|---|
-| `enable` | bool | `false` |
-| `package` | package | this flake's CLI |
-| `url`, `api`, `chlive`, `players`, `name` | string or null | null (see the config below) |
-| `roots` | list of strings | `[]` (the CLI's default) |
-| `slots` | positive int or null | null (2) |
-| `labels` | list of strings | `[]` |
-| `environment` | lines or null | null |
-| `playerArgs` | list of strings | `[]` |
-| `path` | list of packages | `[ git bash coreutils ]`, put first on the players' `PATH` |
-| `user` (NixOS) | string, required | the user it runs as: whose `dirigent login` it uses, whose `~/dirigent` its sessions go in |
+`--native` alone enables managed native sessions. Without an existing directory, each session gets a managed workspace. An absolute existing path must resolve into an allowed tree or be permitted by `--allow-all`. It cannot overlap managed storage. Native sessions can run concurrently in different directories; a directory is locked during use. An existing directory is never cloned into, mirrored, checkpointed, restored or deleted by workspace management, and its session stays pinned. Tool calls can of course change its files.
 
-Releases are built into the `dirigent.cachix.org` cache. Modules don't use the flake's own settings, so add it to your system's Nix (`nix.settings.extra-substituters = [ "https://dirigent.cachix.org" ];` and `extra-trusted-public-keys = [ "dirigent.cachix.org-1:9st/693o4bC8VbqMDHIoYcYn6Mp4PR/zLNCJ7YSI+GQ=" ];`), and use a release's tag (`github:adamchol/dirigent-0/v<version>`) without making its `nixpkgs` follow yours, or the CLI is built rather than downloaded.
-
-Either way, sign in once with `dirigent login` as the host's user. The NixOS module's config is
-`/etc/dirigent/host.toml`; its credentials are the user's own (`~/.config/dirigent/credentials.json`).
-
-Earlier versions had `sudo dirigent host install --system` and a nix-darwin module, which ran the
-host as a system daemon. On a Mac that daemon can't reach your login keychain or the Simulator, so
-they're gone: remove the daemon (drop `services.dirigent-host` from your nix-darwin config, or
-`sudo launchctl bootout system/dev.dirigent.host` and delete
-`/Library/LaunchDaemons/dev.dirigent.host.plist`, `/etc/dirigent`), then install the agent as above.
-`dirigent host status` points out a daemon left behind.
-
-### By hand
-
-`dirigent host run` runs the host in the foreground (`RUST_LOG=dirigent=debug` for more).
+**Native means full OS-user access.** Directory selection is not a sandbox. No CPU, RAM or disk limits apply to native sessions. Set up tools, signing and permissions on the computer itself. Only the installed service reuses its installation flags. Foreground and one-shot flags apply to that invocation alone. To turn native off, remove it from `worker.toml` and run `dirigent worker up` without native flags. Already running players keep their leases until stopped or revoked.
 
 ## Configuration
 
-`~/.config/dirigent/host.toml` (the NixOS module's: `/etc/dirigent/host.toml`; `$DIRIGENT_HOST_CONFIG`
-overrides). Every key is optional; unknown keys are an error.
+`~/.config/dirigent/worker.toml` (`$DIRIGENT_WORKER_CONFIG` overrides). All fields are optional. Example:
 
 ```toml
-url = "https://dirigent.example.com"   # the web's address; /api, /live and the players' service from it
-# players = "http://dirigent-control.tailnet.ts.net:8091"  # control's players' service, if elsewhere
-name = "adams-macbook"                 # how you'll see it; default: the hostname
-roots = ["~/dirigent"]                 # where sessions' directories go
-slots = 2                              # sessions at once
-labels = ["xcode", "arm64"]            # shown with it in the web
-environment = """
-Xcode 26 and the iOS simulators are installed (xcrun simctl).
-Use the `ios` scheme to build.
-"""                                    # added to the agent's description of where it runs
+url = "https://dirigent.example.com"
+name = "studio"
+roots = ["~/dirigent"]
+slots = 3
+labels = ["xcode"]
+# players = "https://control.example.com"  # outbound Host and Lease gRPC
+# chlive = "wss://events.example.com/live" # direct event path
+# engine = "podman"                       # otherwise Podman, then Docker
+# image = "registry.example.com/dirigent-runtime:VERSION"
+# cpu = 8                                 # container scheduling capacity
+# memory = 16                             # GiB
+# disk = 100                              # GiB
+# native = true
+# allow = ["~/src"]                      # or allow_all = true
+# no_container = true
+# enrollment_file = "/run/secrets/worker-grant"
+# kopia_token_file = "/run/secrets/kopia"
 ```
 
-| Key | Default |
-|---|---|
-| `url` | The address you signed in to (`dirigent login`). |
-| `api`, `chlive`, `players` | From `url`: `<url>/api`, `wss://…/live`, `<url>`. Needed if you signed in with `--control`. |
-| `name` | `hostname -s`. Your hosts' names are what you pick in **Runs on**; a second host with the same name replaces the first. |
-| `roots` | `~/dirigent`. A session's directory is reused in whichever root has it; new ones go in the first. |
-| `slots` | 2. A start beyond it is refused ("the host is full"). |
-| `labels` | None. |
-| `environment` | None. The agent is always told it runs as `<user>` on `<name>`, a `<system>` machine of yours. |
-| `player_args` | None: extra flags for the players. |
+`url` gives the API at `/api`, WebSocket at `/live` and players' gRPC at the origin (`hosts.expose` in the chart). Override `api`, `players` or `chlive` for a private route, such as a tailnet. Each player opens its own WebSocket, not a tunnel through the worker or control. With an explicit direct chlive address and a web API, the player tries the web proxy instead if direct TCP connection fails at startup. Both routes must serve the same install. Make sure the addresses work **from inside containers**, where loopback is not the worker. The stock runtime image is `ghcr.io/adamchol/dirigent-runtime` with the CLI release tag (`master` in development); `nix build .#runtime-image` builds it locally.
 
-The host reconnects by itself (backing off up to 30 seconds) when the connection drops.
+For declarative setup import `dirigent.homeManagerModules.dirigent-worker` or `dirigent.nixosModules.dirigent-worker` and configure `services.dirigent-worker`. On NixOS set `user` and provision the account's engine (including subordinate IDs and delegated cgroups where required). `enrollmentFile` is a path string, never a secret literal. The modules also accept `package`, `path`, `playerArgs`, `environment`, `native`, `noContainer`, `allow`, `allowAll`, `kopiaTokenFile`, the endpoint names, `engine`, `image`, `slots`, `cpu`, `memory`, `disk`, `labels`, `roots` and `name`.
 
-## Running sessions on it
-
-- **New sessions**: the new-session form's **Runs on** lists your connected hosts.
-- **Existing sessions**: an idle session's menu → **Runs on**. The move applies at its next start.
-- **API**: `PUT /sessions/{id}/environment {"host": "adams-macbook"}` (`null` for the cluster), or
-  `environment` when making it.
-
-Starting a session placed on a host that isn't connected fails with *the session runs on name, which
-isn't connected*; it stays idle until the host is back or you move it.
-
-Each session gets `<root>/<session-id>/` with:
-
-| Path | What |
-|---|---|
-| `workspace/` | The workspace |
-| `state/` | The player's state (its mirror repository) |
-| `environment.md` | What the agent is told about this host |
-| `player.log` | The player's log |
-
-Players outlive the host process: restarting or upgrading `dirigent host` (or uninstalling it)
-leaves running sessions running. Each player is started with a clean environment: `PATH`, `HOME`,
-`USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ` and `RUST_LOG` from the host, plus
-`ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` if set. Your keys and secrets come from control, as in the
-cluster.
-
-When a session is deleted, the host deletes its directory (at once if connected, otherwise when it
-next connects), unless its player is still running. A session that moves away keeps its directory
-on the host.
-
-## Moving between the cluster and hosts
-
-A session's conversation is in the log, and so are its files ([the
-mirror](workspaces.md#the-mirror-in-the-log)). Moved to a host, its player clones the source and
-checks out the session's latest files; moved back, the same happens in a VM. Ignored files and files
-over 50 MB don't move. The agent is told the session moved, and where it runs now (its environment
-in the system prompt changes too).
-
-A session that comes back to a host it ran on before finds its old directory there; its player
-brings the files up to the session's latest, so what changed elsewhere meanwhile is there, and what
-was deleted is gone. Ignored files (build outputs, dependencies) are as the host left them.
-
-Sessions on hosts aren't checkpointed: their workspace is the host's directory, kept as long as the
-session is there.
+```nix
+services.dirigent-worker = {
+  enable = true;
+  user = "builder"; # NixOS only
+  enrollmentFile = "/run/secrets/worker-grant";
+  slots = 2;
+};
+```

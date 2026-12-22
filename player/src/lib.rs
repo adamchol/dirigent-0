@@ -130,6 +130,10 @@ pub struct Args {
     #[arg(long, env = "CHLIVE_URL", default_value = "ws://127.0.0.1:8080/live")]
     chlive_url: String,
 
+    /// Alternate event route if the preferred endpoint is unreachable at startup.
+    #[arg(long)]
+    chlive_fallback: Option<String>,
+
     #[arg(long, env = "MOCK")]
     mock: bool,
 
@@ -137,6 +141,10 @@ pub struct Args {
     /// it's empty. The model and effort come from the spec too.
     #[arg(long, env = "WORKDIR", default_value = ".")]
     workdir: PathBuf,
+
+    /// Operate in place: the user owns this existing directory, never initialize or sync it.
+    #[arg(long, conflicts_with = "kopia_token")]
+    external_directory: bool,
 
     /// The kopia repository the workspace is checkpointed to after every turn, and restored
     /// from when it's found gone (`kopia repository status -t`). Without it, no checkpoints.
@@ -205,17 +213,52 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         // colored only on a terminal: control writes it to a file
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
+    let mut args = args;
+    if let Some(fallback) = args.chlive_fallback.take() {
+        let url = reqwest::Url::parse(&args.chlive_url)?;
+        let endpoint = (
+            url.host_str().context("missing chlive host")?,
+            url.port_or_known_default().context("missing chlive port")?,
+        );
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                tokio::net::TcpStream::connect(endpoint)
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            warn!("direct chlive route unavailable; trying the web proxy");
+            args.chlive_url = fallback;
+        }
+    }
     let cli: &'static Args = Box::leak(Box::new(args));
     let mut signals = stop::signals();
 
-    std::fs::create_dir_all(&cli.workdir)
-        .with_context(|| format!("--workdir {}", cli.workdir.display()))?;
+    if !cli.external_directory {
+        std::fs::create_dir_all(&cli.workdir)
+            .with_context(|| format!("--workdir {}", cli.workdir.display()))?;
+    } else {
+        anyhow::ensure!(cli.workdir.is_dir(), "existing workspace is missing");
+    }
     let workdir: &'static Path = Box::leak(
         cli.workdir
             .canonicalize()
             .with_context(|| format!("--workdir {}", cli.workdir.display()))?
             .into_boxed_path(),
     );
+    let _directory_lock = if cli.external_directory {
+        anyhow::ensure!(
+            workdir == cli.workdir,
+            "existing directory changed since worker authorization"
+        );
+        let lock = std::fs::File::open(workdir)?;
+        lock.try_lock()
+            .context("existing directory already in use")?;
+        Some(lock)
+    } else {
+        None
+    };
     let environment: &'static str = match &cli.environment {
         Some(path) => Box::leak(
             std::fs::read_to_string(path)
@@ -337,15 +380,19 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             settings: lease.settings(),
             make: model_maker(cli, &lease, id.to_string()),
         };
-        let (log, mirror) = workspace::open(
-            &mut session,
-            workdir,
-            spec.source.as_ref(),
-            checkpoints,
-            &state.join("sync"),
-            Secrets::new(lease.tokens()),
-        )
-        .await?;
+        let (log, mirror) = if cli.external_directory {
+            (session.load().await?, None)
+        } else {
+            workspace::open(
+                &mut session,
+                workdir,
+                spec.source.as_ref(),
+                checkpoints,
+                &state.join("sync"),
+                Secrets::new(lease.tokens()),
+            )
+            .await?
+        };
         let mirror: Option<&'static Mutex<Mirror>> =
             mirror.map(|m| &*Box::leak(Box::new(Mutex::new(m))));
         let dir = tempfile::Builder::new()

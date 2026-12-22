@@ -58,20 +58,27 @@ pub struct Host {
     pub os: String,
     pub arch: String,
     pub version: String,
+    #[serde(rename = "busy")]
     pub started: u32,
     pub slots: u32,
 }
 
 #[derive(Deserialize)]
 struct Environments {
-    hosts: Vec<Host>,
+    workers: Vec<serde_json::Value>,
 }
 
-/// What the dirigent runs, and your hosts.
+/// What the dirigent runs, and workers.
 pub async fn fetch(api: &mut Api) -> anyhow::Result<(About, Vec<Host>)> {
     let about: About = api.get("/about").await?;
     let environments: Environments = api.get("/environments").await?;
-    Ok((about, environments.hosts))
+    let online = environments
+        .workers
+        .into_iter()
+        .filter(|w| w["online"] == true)
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()?;
+    Ok((about, online))
 }
 
 /// `about` and `hosts` as `dirigent version` prints them, under this CLI's version `cli`, for a
@@ -148,9 +155,9 @@ pub fn render(cli: &str, url: &str, about: &About, hosts: &[Host]) -> String {
         }
     }
     if hosts.is_empty() {
-        row(&mut out, "your hosts", "none connected");
+        row(&mut out, "workers", "none connected");
     } else {
-        row(&mut out, "your hosts", "");
+        row(&mut out, "workers", "");
         for h in hosts {
             let _ = writeln!(
                 out,
@@ -220,7 +227,7 @@ clickhouse  unknown
 pods
   chlive  dirigent-chlive-0  ready               chlive:sha-1
   web     dirigent-web-1     pending, 2 restarts  web:0.1.12
-your hosts
+workers
   macbook        0.1.12+abc1234, macOS 15.2 aarch64, 1/2 sessions
 couldn't read ClickHouse: no answer in 5 seconds
 "
@@ -244,6 +251,6 @@ couldn't read ClickHouse: no answer in 5 seconds
             out.contains("pods        none (not in Kubernetes)\n"),
             "{out}"
         );
-        assert!(out.contains("your hosts  none connected\n"), "{out}");
+        assert!(out.contains("workers     none connected\n"), "{out}");
     }
 }

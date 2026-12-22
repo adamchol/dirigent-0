@@ -132,7 +132,7 @@ key: …"), a refused key (`API error 401`), a broken ChatGPT link, or a plan's 
 **Events stop arriving or flushing.** Check chlive logs, journal free space and ClickHouse grants.
 Keep chlive's HTTP listener private; only proxy `/live` to users. The admin token also permits
 reconciliation: never expose it to clients. A stalled or ambiguous flush can require manual
-[recovery](https://github.com/dialohq/chlive/blob/e09d71b71f93885af8ac6a776da7339cd59cea64/docs/native.md#ambiguous-destination-writes).
+[recovery](https://github.com/dialohq/chlive/blob/bdf7be845eb2bf38376786bc96c0d26ac5cb86d4/docs/native.md#ambiguous-destination-writes).
 Verify the entire pending range and fence writers before intervention. Never delete WAL files.
 
 **Players are refused: "control leases sessions only to the players it started".** A player without
@@ -153,9 +153,9 @@ get it.
 systems](machines-and-systems.md#the-clusters-own-system): the Events say why, and the stock system
 runs until the configuration changes.
 
-**A host doesn't appear.** See [Hosts](../guides/hosts.md#requirements): the host must reach
-control's players' service (`hosts.expose`, or a private `players` address) and be signed in as the
-user looking for it.
+**A worker doesn't appear.** See [Workers](../guides/hosts.md#configuration): the worker must reach
+control's players' service (`hosts.expose`, or a private `players` address), have a valid machine
+credential and advertise an enabled runtime. Check the enrolling account or shared scope.
 
 ## Uninstalling
 

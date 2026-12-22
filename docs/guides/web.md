@@ -47,7 +47,7 @@ Copy ID, Archive (or Unarchive, and Delete… once archived).
 | **Paid with** | **Anthropic API** or **ChatGPT plan** (only once you've linked a working plan). |
 | **Model** | Free text for Anthropic (default `claude-sonnet-5`); a list of your plan's models for ChatGPT. |
 | **Thinking** | No thinking, Low, Medium (default), High, Max. |
-| **Runs on** | Shown when you have hosts connected: **The cluster**, or one of your hosts. |
+| **Environment** | Cluster, automatic or pinned container, or native on an explicitly enabled personal worker. |
 | **Machine** | Cores, memory and disk, for the cluster. Left at the default, the session gets the default machine as it is when it starts. A machine other than the default can't use a warm VM, so it starts slower. |
 | **Start it** | On (default): a player takes it at once. |
 
@@ -114,7 +114,6 @@ The **…** at the top:
 |---|---|
 | **Rename** | Title (up to 80 characters) and description (up to 300). **Keep this name** (on by default) stops the agent from renaming it; off, it names it again as the work moves on. |
 | **Secrets** | The session's own secrets, and the names it gets from yours. See [Accounts and secrets](accounts-and-secrets.md#secrets). |
-| **Runs on** | (Idle sessions.) The cluster or one of your hosts, for its next start. A session placed on a host that isn't connected shows it as **(not connected)**. |
 | **Open locally** | The commands to follow its workspace on your machine (`dirigent login`, `dirigent sync`). |
 | **Copy ID** | The session's id. |
 | **Stop** / **Stop now** | (Running sessions.) Stop lets the turn finish first; Stop now cancels it. |
@@ -137,7 +136,7 @@ At the bottom of the sidebar:
   - **The chat shows**: Conversation, Activity or All events.
   - **New sessions' machines**: the default machine, or your own default when the install lets
     users set one; and which NixOS system new sessions get.
-  - **Your hosts**: your machines connected now with `dirigent host`.
+  - **Workers**: pair a new computer, review availability, drain, resume or revoke it.
 - **About and debug info**: what runs, for bug reports: the web's and control's versions (control's
   start and runner), the players' VM image and system, Postgres's and ClickHouse's versions, in
   Kubernetes the install's pods (component, images, ready, restarts), your hosts' versions, and the

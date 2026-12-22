@@ -385,7 +385,7 @@ dependencies = [
 [[package]]
 name = "chlive-client"
 version = "0.1.0"
-source = "git+https://github.com/dialohq/chlive?rev=e09d71b71f93885af8ac6a776da7339cd59cea64#e09d71b71f93885af8ac6a776da7339cd59cea64"
+source = "git+https://github.com/dialohq/chlive?rev=bdf7be845eb2bf38376786bc96c0d26ac5cb86d4#bdf7be845eb2bf38376786bc96c0d26ac5cb86d4"
 dependencies = [
  "chlive-protocol",
  "futures",
@@ -399,7 +399,7 @@ dependencies = [
 [[package]]
 name = "chlive-protocol"
 version = "0.1.0"
-source = "git+https://github.com/dialohq/chlive?rev=e09d71b71f93885af8ac6a776da7339cd59cea64#e09d71b71f93885af8ac6a776da7339cd59cea64"
+source = "git+https://github.com/dialohq/chlive?rev=bdf7be845eb2bf38376786bc96c0d26ac5cb86d4#bdf7be845eb2bf38376786bc96c0d26ac5cb86d4"
 dependencies = [
  "serde",
  "serde_json",

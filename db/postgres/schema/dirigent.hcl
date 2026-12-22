@@ -52,6 +52,13 @@ table "dirigent.sessions" {
     type = text
     null = true
   }
+  # Runtime constraints and the intent to recover a lost worker lease after sleep.
+  column "execution" { type = jsonb }
+  column "resume_worker" {
+    type = boolean
+    null = false
+    default = false
+  }
   # Unsent text, private to the owner; never part of the log or the session listing.
   column "draft" {
     type = text
@@ -401,6 +408,56 @@ table "dirigent.nix_paths" {
   primary_key { columns = [column.path] }
 }
 
+# Enrollment proofs are consumed atomically. Neither grants nor workers hold plaintext tokens.
+table "dirigent.worker_grants" {
+  column "proof" { type = text }
+  column "owner" {
+    type = text
+    null = false
+  }
+  column "shared" {
+    type = boolean
+    null = false
+  }
+  column "expires" {
+    type = timestamptz
+    null = false
+  }
+  primary_key { columns = [column.proof] }
+}
+
+table "dirigent.workers" {
+  column "id" { type = uuid }
+  column "owner" {
+    type = text
+    null = false
+  }
+  column "name" {
+    type = text
+    null = false
+  }
+  column "credential" {
+    type = text
+    null = false
+  }
+  column "shared" {
+    type = boolean
+    null = false
+  }
+  column "draining" {
+    type = boolean
+    null = false
+    default = false
+  }
+  # Temporary identities expire after losing contact.
+  column "expires" { type = timestamptz }
+  primary_key { columns = [column.id] }
+  index "workers_credential" {
+    unique = true
+    columns = [column.credential]
+  }
+}
+
 publication "dirigent_chlive" {
   tables = [table.dirigent.session_access, table.dirigent.insert_kinds]
 }
@@ -412,6 +469,7 @@ grant {
     table.dirigent.api_keys, table.dirigent.user_secrets, table.dirigent.session_secrets,
     table.dirigent.web_sessions, table.dirigent.github_installations, table.dirigent.user_settings,
     table.dirigent.player_systems, table.dirigent.nix_paths,
+    table.dirigent.worker_grants, table.dirigent.workers,
   ]
   to         = [role.dirigent_control]
 }

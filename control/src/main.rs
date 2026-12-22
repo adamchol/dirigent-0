@@ -10,6 +10,7 @@ mod auth;
 mod bootstrap;
 mod brave;
 mod chatgpt;
+mod dispatch;
 mod github;
 mod hosts;
 mod leases;
@@ -24,6 +25,7 @@ mod settings;
 mod signin;
 mod system;
 mod token;
+mod workers;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -41,7 +43,8 @@ use axum::{Json, Router};
 use clap::Parser;
 use dirigent_protocol::control::pb::players_server::{Players, PlayersServer};
 use dirigent_protocol::control::{
-    pb, player_subject, Part, Provider, Resources, Role, SessionInfo, SessionSpec, Settings, Source,
+    pb, player_subject, Execution, Part, Provider, Resources, Role, Runtime, SessionInfo,
+    SessionSpec, Settings, Source,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -556,7 +559,14 @@ fn router(control: &'static Control) -> Router {
         .route("/search", post(brave::search))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/machines", get(get_machines))
-        .route("/environments", get(get_environments))
+        .route("/environments", get(workers::list))
+        .route("/workers", get(workers::list))
+        .route("/workers/grants", post(workers::grant))
+        .route("/workers/enroll", post(workers::enroll))
+        .route(
+            "/workers/{id}",
+            axum::routing::put(workers::drain).delete(workers::revoke),
+        )
         .route("/session", post(open_sign_in).delete(close_sign_in))
         .route("/session/token", post(sign_in_token))
         .route("/token", post(chlive_token))
@@ -1021,22 +1031,11 @@ async fn get_machines(
     Json(&control.machines)
 }
 
-/// Where the caller's sessions can run: the cluster (when control runs players there, on its
-/// machines) and their hosts connected now.
-async fn get_environments(
-    State(control): State<&'static Control>,
-    Caller(caller): Caller,
-) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "cluster": control.runner.map(|_| &control.machines),
-        "hosts": control.hosts.of(&caller),
-    }))
-}
-
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Placement {
-    /// One of the owner's hosts, by name; none, the cluster.
     host: Option<String>,
+    execution: Option<Execution>,
 }
 
 /// Place the session, the caller's, on one of their hosts or the cluster: its next player starts
@@ -1048,9 +1047,34 @@ async fn put_environment(
     Json(body): Json<Placement>,
 ) -> Result<StatusCode, Failed> {
     owned(control, id, &caller).await?;
-    let host = body.host.filter(|h| !h.is_empty());
-    match control.store.place(id, host.as_deref()).await {
-        Ok(()) => {
+    let _guard = control.hosts.admission.lock().await;
+    let host = body.host;
+    dispatch::validate(control, &caller, host.as_deref(), body.execution.as_ref()).await?;
+    let old = control
+        .store
+        .placement(id)
+        .await
+        .map_err(|e| failed("reading placement", e))?
+        .ok_or_else(not_found)?;
+    if body.execution.as_ref().and_then(|e| e.directory.as_ref())
+        != old.execution.as_ref().and_then(|e| e.directory.as_ref())
+        || (old.execution.is_some_and(|e| e.directory.is_some()) && host != old.pin)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "An existing directory stays with its original session and worker".into(),
+        ));
+    }
+    match control
+        .store
+        .place(id, host.as_deref(), body.execution.as_ref())
+        .await
+    {
+        Ok(false) => Err((
+            StatusCode::CONFLICT,
+            "Stop the session before moving it".into(),
+        )),
+        Ok(true) => {
             info!(session = %id, host, "session placed");
             Ok(StatusCode::NO_CONTENT)
         }
@@ -1114,11 +1138,16 @@ async fn put_machine(
     Json(asked): Json<Partial>,
 ) -> Result<StatusCode, Failed> {
     owned(control, id, &caller).await?;
+    let admission = control.hosts.admission.lock().await;
     match control.store.placement(id).await {
-        Ok(Some((_, Some(host)))) => {
+        Ok(Some(p))
+            if p.execution
+                .as_ref()
+                .is_some_and(|e| e.runtime == Runtime::Native) =>
+        {
             return Err((
                 StatusCode::CONFLICT,
-                format!("the session runs on your host {host}, whose machine it has"),
+                "native sessions have no machine limits".into(),
             ))
         }
         Ok(Some(_)) => {}
@@ -1166,6 +1195,7 @@ async fn put_machine(
     // a player on its way (on the old machine), or away: the lease is taken from it
     let dropped = control.store.drop_lease(id).await;
     drop(attached);
+    drop(admission);
     match dropped {
         Ok(false) => {
             info!(session = %id, ?machine, "session's machine changed");
@@ -1375,6 +1405,7 @@ async fn jwks(State(control): State<&'static Control>) -> Json<serde_json::Value
 /// Deletes the expired leases, every second, and starts another player for each that one of
 /// ours held: it was lost (crashed, or never came) without giving the session back.
 async fn sweep(control: &'static Control) {
+    tokio::spawn(dispatch::recover(control));
     let runner = control.runner.map_or("", |r| r.id());
     let mut every = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -1433,16 +1464,14 @@ impl From<Reserve> for Started {
 
 /// Start a player for `session`, unless one holds it.
 async fn start(control: &'static Control, session: Uuid) -> anyhow::Result<Started> {
-    match control.store.placement(session).await? {
-        None => return Ok(Started::Unknown),
-        Some((owner, Some(name))) => {
-            let Some(host) = control.hosts.get(&owner, &name) else {
-                return Ok(Started::Away(name));
-            };
-            return start_on(control, session, &*host, None).await;
-        }
-        Some((_, None)) => {}
+    let guard = control.hosts.admission.lock().await;
+    let Some(p) = control.store.placement(session).await? else {
+        return Ok(Started::Unknown);
+    };
+    if p.execution.is_some() || p.pin.is_some() {
+        return dispatch::start(control, session, p, guard, false).await;
     }
+    drop(guard);
     let Some(runner) = control.runner else {
         return Ok(Started::NoRunner);
     };
@@ -1559,9 +1588,10 @@ struct NewSession {
     /// Start it too, as `POST …/start` does.
     #[serde(default)]
     start: bool,
-    /// Where it runs: one of the owner's hosts, by name (none: the cluster).
     #[serde(default)]
     environment: Option<String>,
+    #[serde(default)]
+    execution: Option<Execution>,
 }
 
 type Failed = (StatusCode, String);
@@ -1610,7 +1640,39 @@ async fn put_session(
             .and_then(|s| settings::Settings::kept(s).machine),
         false => None,
     };
-    body.spec.resources = machines.resolve(body.resources, own);
+    dispatch::validate(
+        control,
+        &caller,
+        body.environment.as_deref(),
+        body.execution.as_ref(),
+    )
+    .await?;
+    if body
+        .execution
+        .as_ref()
+        .is_some_and(|e| e.directory.is_some())
+        && body.spec.source.is_some()
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "An existing directory cannot have a clone source".into(),
+        ));
+    }
+    if body
+        .execution
+        .as_ref()
+        .is_some_and(|e| e.runtime == Runtime::Native)
+    {
+        if body.resources.is_some() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Native sessions do not take resource limits".into(),
+            ));
+        }
+        body.spec.resources = None;
+    } else {
+        body.spec.resources = machines.resolve(body.resources, own);
+    }
     if let Some(why) = body.spec.resources.and_then(|r| machines.over(r)) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1623,18 +1685,18 @@ async fn put_session(
     payable(control, body.spec.provider, &caller).await?;
     let put = control
         .store
-        .put_session(id, &body.spec, &caller, &body.viewers)
+        .put_session(
+            id,
+            &body.spec,
+            &caller,
+            &body.viewers,
+            body.environment.as_deref(),
+            body.execution.as_ref(),
+        )
         .await;
     let status = match put {
         Ok(Put::Made) => {
             info!(session = %id, owner = caller, viewers = ?body.viewers, spec = ?body.spec, "session made");
-            if let Some(host) = body.environment.as_deref() {
-                control
-                    .store
-                    .place(id, Some(host))
-                    .await
-                    .map_err(|e| failed(&format!("placing the session {id}"), e))?;
-            }
             // perhaps a user active anew, whose warm VMs there are
             if machines.per_user {
                 control.pool.wake();
@@ -1672,10 +1734,7 @@ fn started(id: Uuid, r: anyhow::Result<Started>) -> Result<(), Failed> {
         Ok(Started::Importing) => {
             Err((StatusCode::CONFLICT, "the session is being imported".into()))
         }
-        Ok(Started::Away(host)) => Err((
-            StatusCode::CONFLICT,
-            format!("the session runs on {host}, which isn't connected"),
-        )),
+        Ok(Started::Away(host)) => Err((StatusCode::CONFLICT, host)),
         Ok(Started::NoRunner) => Err((
             StatusCode::NOT_IMPLEMENTED,
             "control runs no players (no --players)".into(),
@@ -1735,6 +1794,10 @@ async fn stop_session(
 ) -> Result<StatusCode, Failed> {
     owned(control, id, &caller).await?;
     let now = body.map(|b| b.0).unwrap_or_default().now;
+    let _guard = control.hosts.admission.lock().await;
+    dispatch::stop(control, id)
+        .await
+        .map_err(|e| failed("stopping recovery", e))?;
     let attached = control.attached.lock().await;
     if let Some(a) = attached.get(&id) {
         // a stop that's now stays so; a stop ends a move
@@ -2137,19 +2200,19 @@ impl Players for Lessor {
     type WaitStream = ReceiverStream<Result<pb::Assigned, Status>>;
     type HostStream = ReceiverStream<Result<pb::ToHost, Status>>;
 
-    /// A host connects, as its user, to run players for their sessions placed on it; it's there
-    /// for as long as the call is.
+    /// A worker connects using its own credential. Only the current stream may accept work.
     async fn host(
         &self,
         request: Request<Streaming<pb::FromHost>>,
     ) -> Result<Response<Self::HostStream>, Status> {
         let control = self.0;
-        let headers = request.metadata().clone().into_headers();
-        let owner = control
-            .auth
-            .caller(&headers)
-            .await
-            .map_err(Status::unauthenticated)?;
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or_else(|| Status::unauthenticated("worker credential required"))?
+            .to_owned();
         let mut inbound = request.into_inner();
         let first = tokio::time::timeout(ASK_TIMEOUT, inbound.message())
             .await
@@ -2165,7 +2228,8 @@ impl Players for Lessor {
         }
         let (tx, rx) = mpsc::channel(16);
         let had = hello.sessions.clone();
-        let host = control.hosts.connect(&owner, hello, tx);
+        let (owner, shared, host) = workers::connect(control, &token, hello, tx).await?;
+        let mut close = host.close.subscribe();
         info!(
             owner,
             host = host.hello.name,
@@ -2175,12 +2239,20 @@ impl Players for Lessor {
         tokio::spawn(async move {
             // what it has of sessions that are gone, or aren't its user's
             for session in had.iter().filter_map(|s| Uuid::parse_str(s).ok()) {
-                if let Ok(None | Some(Role::Viewer)) = control.store.role(session, &owner).await {
+                let gone = if shared {
+                    matches!(control.store.placement(session).await, Ok(None))
+                } else {
+                    matches!(
+                        control.store.role(session, &owner).await,
+                        Ok(None | Some(Role::Viewer))
+                    )
+                };
+                if gone {
                     let _ = host.forget(session).await;
                 }
             }
-            loop {
-                match inbound.message().await {
+            while !*close.borrow_and_update() {
+                match tokio::select! { r=inbound.message()=>r, _=close.changed()=>break } {
                     Ok(Some(pb::FromHost { msg: Some(msg) })) => match msg {
                         pb::from_host::Msg::Started(s) => host.answered(&s.player, Ok(())),
                         pb::from_host::Msg::StartFailed(f) => {
@@ -2244,7 +2316,11 @@ impl Players for Lessor {
         }
         let conn = control.connections.fetch_add(1, Ordering::Relaxed);
         let mut attached = control.attached.lock().await;
-        let (epoch, spec, owner) = match control.store.acquire(session, &subject, ask.epoch).await {
+        let (epoch, spec, owner) = match control
+            .store
+            .acquire(session, &subject, ask.epoch, reserved)
+            .await
+        {
             Ok(Acquire::Acquired(epoch, spec, owner)) => {
                 // its VM came up (in the cluster's system, if it was started with it; on the stock
                 // image, if it was started again so, which says the system is broken)
@@ -3571,13 +3647,14 @@ mod e2e {
             assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         }
         assert_eq!(info(&base, s).await.spec.resources, on(machine(6, 8, 40)));
-        // a session on a host has the host's
+        // A native session has no machine limits, even while the worker is offline.
+        let (worker, _) = enroll_worker(&base).await;
         let placed = send_json(
             &base,
             A,
             reqwest::Method::PUT,
             &format!("/sessions/{s}/environment"),
-            serde_json::json!({ "host": "mac" }),
+            serde_json::json!({ "host": worker, "execution":{"runtime":"native"} }),
         )
         .await;
         assert_eq!(placed.0, reqwest::StatusCode::NO_CONTENT);
@@ -3590,6 +3667,40 @@ mod e2e {
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
     }
 
+    async fn enroll_worker(base: &Ctl) -> (String, String) {
+        let grant = call(A, reqwest::Method::POST, base, "/workers/grants")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let enroll = || {
+            call(A, reqwest::Method::POST, base, "/workers/enroll")
+                .json(&serde_json::json!({"ticket":grant["ticket"],"name":"mac"}))
+                .send()
+        };
+        let identity = enroll()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            enroll().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        (
+            identity["id"].as_str().unwrap().to_string(),
+            identity["token"].as_str().unwrap().to_string(),
+        )
+    }
+
     #[tokio::test]
     async fn e2e_a_session_placed_on_a_host_starts_there_while_its_connected() {
         let runner = recorder(false);
@@ -3597,17 +3708,21 @@ mod e2e {
             return;
         };
         let (s, gone) = (Uuid::new_v4(), Uuid::new_v4());
+        let (worker, token) = enroll_worker(&base).await;
         put(&base, s).await;
         let placed = send_json(
             &base,
             A,
             reqwest::Method::PUT,
             &format!("/sessions/{s}/environment"),
-            serde_json::json!({ "host": "mac" }),
+            serde_json::json!({ "host": worker, "execution":{"runtime":"native"} }),
         )
         .await;
         assert_eq!(placed.0, reqwest::StatusCode::NO_CONTENT);
-        assert_eq!(info(&base, s).await.environment.as_deref(), Some("mac"));
+        assert_eq!(
+            info(&base, s).await.environment.as_deref(),
+            Some(worker.as_str())
+        );
         let start = format!("/sessions/{s}/start");
         assert_eq!(
             post(&base, &start, None).await,
@@ -3624,6 +3739,7 @@ mod e2e {
                 os: "macos".into(),
                 arch: "aarch64".into(),
                 slots: 1,
+                native: true,
                 sessions,
                 ..Default::default()
             })),
@@ -3638,7 +3754,8 @@ mod e2e {
             .await
             .unwrap();
         let mut call = Request::new(ReceiverStream::new(rx));
-        call.metadata_mut().insert(auth::CALLER, A.parse().unwrap());
+        call.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
         let mut inbound = client.host(call).await.unwrap().into_inner();
         // what it has of a session that's no more goes; its user's stays
         let Some(pb::ToHost {
@@ -3649,10 +3766,38 @@ mod e2e {
         };
         assert_eq!(f.session, gone.to_string());
         let (_, listed) = get_json(&base, A, "/environments").await;
-        assert_eq!(listed["hosts"][0]["name"], "mac");
-        assert_eq!(listed["hosts"][0]["os"], "macos");
+        let this = listed["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == worker)
+            .unwrap();
+        assert_eq!(this["name"], "mac");
+        assert_eq!(this["os"], "macos");
         let (_, others) = get_json(&base, B, "/environments").await;
-        assert_eq!(others["hosts"], serde_json::json!([]));
+        assert!(!others["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == worker));
+        let path = format!("/workers/{worker}");
+        for (user, draining, code) in [(B, true, 404), (A, true, 204), (A, false, 204)] {
+            let (status, _) = send_json(
+                &base,
+                user,
+                reqwest::Method::PUT,
+                &path,
+                serde_json::json!({"draining":draining}),
+            )
+            .await;
+            assert_eq!(status.as_u16(), code);
+            if code == 204 && draining {
+                assert_eq!(
+                    post(&base, &start, None).await,
+                    reqwest::StatusCode::CONFLICT
+                );
+            }
+        }
 
         // started there, and not by the cluster's runner
         let host = async {
@@ -3673,7 +3818,12 @@ mod e2e {
         let (started, asked) = tokio::join!(post(&base, &start, None), host);
         assert_eq!(started, reqwest::StatusCode::NO_CONTENT);
         assert!(runner.of(s).is_empty());
-        // its player takes the lease with the token it was given
+        // Even a development control requires the per-player token on workers.
+        let mut unreserved = connect(&base).await;
+        assert_eq!(
+            acquire(&mut unreserved, s, &asked.player, Some(asked.epoch)).await,
+            Reply::Refused(Code::Aborted)
+        );
         let mut conn = connect(&base).await;
         assert_eq!(
             acquire_with(
@@ -3686,14 +3836,56 @@ mod e2e {
             .await,
             acquired(asked.epoch)
         );
-        conn.close().await;
+        // Sleep past grace: the original lease disappears, and the same pinned
+        // worker (not the cluster) receives a fresh player with a higher epoch.
+        drop(conn);
+        let replacement = tokio::time::timeout(Duration::from_secs(20), inbound.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Some(pb::to_host::Msg::Start(next)) = replacement.msg else {
+            panic!("no replacement")
+        };
+        assert_eq!(next.session, s.to_string());
+        assert_eq!(next.runtime, "native");
+        assert_eq!((next.cpu, next.memory, next.disk), (0, 0, 0));
+        assert!(next.epoch > asked.epoch);
+        assert!(runner.of(s).is_empty());
+        tx.send(pb::FromHost {
+            msg: Some(pb::from_host::Msg::Started(pb::Started {
+                session: next.session,
+                player: next.player,
+            })),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            post(&base, &format!("/sessions/{s}/stop"), None).await,
+            reqwest::StatusCode::NO_CONTENT
+        );
+        assert!(!info(&base, s).await.recovering);
 
-        // gone, it's listed no more
+        // Disconnected identities stay visible until revoked.
         drop((tx, inbound));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let (_, listed) = get_json(&base, A, "/environments").await;
-            if listed["hosts"] == serde_json::json!([]) {
+            if listed["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["id"] == worker && w["online"] == false)
+            {
+                let (status, _) = send_json(
+                    &base,
+                    A,
+                    reqwest::Method::DELETE,
+                    &path,
+                    serde_json::json!({}),
+                )
+                .await;
+                assert_eq!(status.as_u16(), 204);
                 break;
             }
             assert!(tokio::time::Instant::now() < deadline, "{listed}");

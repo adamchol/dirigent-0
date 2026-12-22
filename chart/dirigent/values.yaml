@@ -224,7 +224,7 @@ control:
 chlive:
   # the published image of the flake's chlive (sha-<12 chars of its commit>; `nix flake check`
   # checks it)
-  image: { repository: ghcr.io/dialohq/chlive, tag: sha-e09d71b71f93, pullPolicy: IfNotPresent }
+  image: { repository: ghcr.io/dialohq/chlive, tag: sha-bdf7be845eb2, pullPolicy: IfNotPresent }
   # One voter. This volume contains acknowledged events not yet in ClickHouse.
   journal:
     storage: 20Gi
@@ -263,12 +263,9 @@ web:
     timeouts: {}
     annotations: {}
 
-# Hosts: your users' own machines running players for their sessions (`dirigent host`), which
-# connect to control's players' service (gRPC) as their user. With `expose`, the web's Ingress or
-# HTTPRoute routes that service's `Lease` and `Host` calls to control too, so a host reaches
-# dirigent at the web's address alone (`url` in its host.toml). Otherwise, reach control's `grpc`
-# port another way (e.g. on a tailnet, with control.service.annotations for the Tailscale
-# operator) and give hosts its address (`players` in host.toml).
+# Outbound workers authenticate with machine credentials. Expose Host and Lease over
+# gRPC at the web origin, or configure `players` in worker.toml for a private route.
+# `chlive` in worker.toml can point directly at the event service instead of /live.
 hosts:
   expose: false
   # The players' own Ingress (beside the web's, at its host and TLS), for an Ingress controller

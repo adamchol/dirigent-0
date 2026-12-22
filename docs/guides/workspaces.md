@@ -20,8 +20,7 @@ checkpoint.
 A player that starts on a fresh machine (a new VM) restores the last checkpoint (**Restoring the
 workspace from its checkpoint…**), then brings it up to date from the mirror.
 
-Checkpoints are made in the cluster. Sessions on [hosts](hosts.md) don't checkpoint: their
-workspace stays in the host's directory, and the mirror covers moves.
+[Workers](hosts.md) keep managed workspaces locally and mirror files for moves. Checkpoints require a configured repository. Existing native directories are never mirrored, restored or checkpointed.
 
 ## The mirror in the log
 

@@ -44,9 +44,9 @@ they're rows written into the session's log through chlive. See [Events](events.
 | `POST /sessions/{id}/stop` | `{"now": bool}` (optional, default false) | `204` | owner |
 | `POST /sessions/{id}/archive` | | `204`. `409` while a player holds it. | owner |
 | `POST /sessions/{id}/unarchive` | | `204` | owner |
-| `PUT /sessions/{id}/environment` | `{"host": "<name>" \| null}` | `204`: where it runs from its next start (`null`, the cluster) | owner |
+| `PUT /sessions/{id}/environment` | `{"host": "<worker UUID>", "execution": {"runtime": "container"}}` | `204`: idle managed sessions only; omit `host` for automatic, `{}` for the cluster | owner |
 | `PUT /sessions/{id}/model` | `{"model", "effort", "provider", "context_limit"?}` (`effort` `null`: no thinking; `provider` default `anthropic`; omit `context_limit` or send `null` to reset) | `204`: its player, if one runs, takes them before its next model call; otherwise its next one starts with them. `422` no model, or no working ChatGPT link | owner |
-| `PUT /sessions/{id}/machine` | `{"cpu", "memory", "disk"}` (each optional: what's left out stays) | `204`: idle, its next start runs on it (or it's the same machine). `202`: active, it moves: its player stops once its turn is done and the next starts on the new machine. `409` placed on a host; `422` over the limits, a part under 1, or a smaller disk | owner |
+| `PUT /sessions/{id}/machine` | `{"cpu", "memory", "disk"}` (each optional: what's left out stays) | `204`: idle, its next start runs on it (or it's the same machine). `202`: active, it moves: its player stops once its turn is done and the next starts on the new machine. `409` native; `422` over the limits, a part under 1, or a smaller disk | owner |
 | `PUT /sessions/{id}/viewers/{subject}` | | `204` | owner |
 | `DELETE /sessions/{id}/viewers/{subject}` | | `204` | owner |
 | `POST /sessions/{id}/import` | | `{"token"}`: a chlive token to write an imported conversation. `409` once the session has run. | owner |
@@ -63,14 +63,14 @@ they're rows written into the session's log through chlive. See [Events](events.
   "source": {"git": {"url": "https://github.com/you/app", "ref": "main"}},
   "resources": {"cpu": 4, "memory": 8, "disk": 40},
   "viewers": ["user:someone@example.com"],
-  "environment": "adams-macbook",
+  "execution": {"runtime": "container", "arch": "aarch64"},
   "start": true
 }
 ```
 
 Every field is optional: `model` defaults to `claude-sonnet-5`, `effort` to `medium` (`null` for no
 thinking), `provider` to `anthropic`, `part` to `coder`, `source` to none. `resources` (cores, GiB,
-GiB) may be partial; what's left out is the default. `environment` names one of your hosts.
+GiB) may be partial; what's left out is the default. `execution` selects a worker runtime, with optional `arch` and `labels`. Omit it for the built-in runner. `environment` pins a worker UUID. Native execution requires a personal pin, accepts no `resources` and optionally an absolute `execution.directory` instead of `source`. Responses include `worker` from the current lease and `recovering` while awaiting recovery.
 `context_limit` caps the working context in tokens (at least 32,000); by default the player uses
 the model's window. The same field on the model endpoint can cap or reset a running session.
 
@@ -124,7 +124,11 @@ the Unix epoch. `secrets` are names: the session's own and its owner's.
 | `GET /settings` | | `{"events": "conversation" \| "activity" \| "all", "machine"?: {"cpu", "memory", "disk"}}` |
 | `PUT /settings` | the whole settings | `machine` only where users have their own defaults. |
 | `GET /machines` | | `{"defaults", "limits", "per_user", "warm"}` |
-| `GET /environments` | | `{"cluster": Machines \| null, "hosts": [{"name", "os", "arch", "cpus", "memory", "labels", "slots", "version", …}]}`: your connected hosts |
+| `GET /workers` or `/environments` | | `{"cluster": Machines \| null, "workers": [{"id", "name", "mine", "shared", "draining", "online", "busy", …}], "admin"}`. Capabilities and available capacity for connected workers only. |
+| `POST /workers/grants` | `{"proof"?: SHA256 hex, "shared"?: bool}` | Approve a pairing proof or obtain a private one-use `ticket` (10 minutes). Shared requires worker admin. |
+| `POST /workers/enroll` | `{"ticket", "name", "temporary"?: bool}` | Exchange the ticket once for `id`, `token`, `owner` and `shared`. Only the worker stream accepts this bearer. |
+| `PUT /workers/{id}` | `{"draining": bool}` | Owner only. Pause or resume scheduling. |
+| `DELETE /workers/{id}` | | Owner only. Revoke the credential and active leases. |
 | `GET /system` | | `{"configured", "state"?: "building" \| "ready" \| "failed" \| "broken", "store_path"?, "error"?}` |
 | `GET /about` | | What runs: `{"control": {"version", "started", "runner"}, "players": {"vm", "system"}, "postgres", "clickhouse", "pods": [{"name", "component", "images", "phase", "ready", "restarts", "started"}] \| null, "errors"}`. `pods` (outside players' VMs and finished Jobs) only in Kubernetes. What control couldn't read within 5 seconds is null, and `errors` say why. |
 

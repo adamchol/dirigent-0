@@ -22,9 +22,9 @@ edges and breaking changes between releases (see the [changelog](CHANGELOG.md)).
 - **A VM per session, sized per session.** On Kubernetes, each player gets a KubeVirt VM (NixOS)
   with the cores, memory and disk its session asked for; warm VMs let starts skip the boot; the
   cluster can have its own NixOS system for them.
-- **Or your own machines.** `dirigent host` lets your laptop or server run your sessions (for
-  example, a Mac for iOS work), and a session moves between the cluster and your machines with its
-  files.
+- **Or your own machines.** [Workers](docs/guides/hosts.md) run Nix containers on laptops or servers.
+  Personal workers can explicitly allow native sessions, for example on a Mac for Xcode. Start with
+  `dirigent worker up`.
 - **Workspaces that survive.** The workspace is checkpointed after every turn and mirrored into the
   log after every change; `dirigent sync` follows it on your machine as a plain folder.
 - **Bring your history.** `dirigent import` turns a Claude Code or Codex session into a dirigent
@@ -40,7 +40,7 @@ edges and breaking changes between releases (see the [changelog](CHANGELOG.md)).
   dirigents ┘          │          └──────┬─────────────────┬─────────┘
                        │                 │ starts          │ leases (gRPC)
                        ▼                 ▼                 │
-                    chlive ◀──────── players (KubeVirt VMs, or `dirigent host`)
+                    chlive ◀──────── players (KubeVirt VMs or outbound workers)
               (live log, grants)
                        │
                        └────── embedded journal ──▶ ClickHouse

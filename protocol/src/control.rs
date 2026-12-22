@@ -299,6 +299,46 @@ impl From<Effort> for pb::Effort {
     }
 }
 
+/// Worker-specific placement constraints. No execution request means the built-in runner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Execution {
+    pub runtime: Runtime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runtime {
+    #[default]
+    Container,
+    Native,
+}
+
+impl Resources {
+    pub fn fits(self, capacity: Self) -> bool {
+        self.cpu > 0
+            && self.memory > 0
+            && self.disk > 0
+            && self.cpu <= capacity.cpu
+            && self.memory <= capacity.memory
+            && self.disk <= capacity.disk
+    }
+
+    pub fn remaining(self, used: Self) -> Self {
+        Self {
+            cpu: self.cpu.saturating_sub(used.cpu),
+            memory: self.memory.saturating_sub(used.memory),
+            disk: self.disk.saturating_sub(used.disk),
+        }
+    }
+}
+
 /// A session, as control's HTTP API shows it to a caller (`GET /sessions/{id}`, `GET /sessions`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -326,9 +366,16 @@ pub struct SessionInfo {
     /// milliseconds since the Unix epoch.
     #[serde(default)]
     pub archived: Option<i64>,
-    /// Where its owner placed it: one of their hosts, by name; none, the cluster.
+    /// Worker ID when pinned; otherwise choose by execution constraints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Execution>,
+    /// From the lease, not necessarily pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default)]
+    pub recovering: bool,
 }
 
 /// A user's part in a session.
@@ -367,6 +414,9 @@ mod tests {
             secrets: vec!["GITHUB_TOKEN".into()],
             archived: None,
             environment: None,
+            execution: None,
+            worker: None,
+            recovering: false,
         };
         let wire = serde_json::to_value(&info).unwrap();
         assert_eq!(

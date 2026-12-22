@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import * as api from "./api.ts";
-import type { About, Host, SessionInfo, Who } from "./api.ts";
+import type { About, Worker, SessionInfo, Who } from "./api.ts";
 import type { LiveStatus } from "./Session.tsx";
 import { systemText } from "./Settings.tsx";
 
@@ -28,13 +28,13 @@ function read<T>(p: Promise<T>, set: (r: Read<T>) => void) {
 export function AboutDialog(props: { open: boolean; who: Who; session?: SessionInfo; status: LiveStatus | null; close: () => void }) {
   const [web, setWeb] = useState<Read<string>>(null);
   const [about, setAbout] = useState<Read<About>>(null);
-  const [hosts, setHosts] = useState<Read<Host[]>>(null);
+  const [hosts, setHosts] = useState<Read<Worker[]>>(null);
   useEffect(() => {
     if (!props.open) return;
     read(api.webVersion(), setWeb);
     read(api.about(props.who), setAbout);
     read(
-      api.environments(props.who).then((e) => e.hosts),
+      api.environments(props.who).then((e) => e.workers.filter(w => w.online)),
       setHosts,
     );
   }, [props.open, props.who]);
@@ -119,15 +119,15 @@ export function AboutDialog(props: { open: boolean; who: Who; session?: SessionI
                 ))}
               </>
             )}
-            <Row name="Your hosts">
+            <Row name="Workers">
               {shown(hosts, (hs) =>
                 hs.length === 0 ? (
                   "none connected"
                 ) : (
                   <ul className="flex flex-col gap-1">
                     {hs.map((h) => (
-                      <li key={h.name}>
-                        {api.hostLine(h)} · {h.version}
+                      <li key={h.id}>
+                        {h.name} · {h.os} {h.arch} · {h.version}
                       </li>
                     ))}
                   </ul>

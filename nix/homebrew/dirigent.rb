@@ -23,15 +23,15 @@ class Dirigent < Formula
   # The host: players run in process groups of their own, so they outlive it (each holds its
   # session's lease) when the service is stopped or restarted.
   service do
-    run [opt_bin/"dirigent", "host", "run"]
+    run [opt_bin/"dirigent", "worker", "run"]
     keep_alive true
     environment_variables PATH: std_service_path_env
-    log_path var/"log/dirigent-host.log"
-    error_log_path var/"log/dirigent-host.log"
+    log_path var/"log/dirigent-worker.log"
+    error_log_path var/"log/dirigent-worker.log"
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/dirigent --version")
-    assert_match "slots", shell_output("#{bin}/dirigent host --help")
+    assert_match "--foreground", shell_output("#{bin}/dirigent worker up --help")
   end
 end
