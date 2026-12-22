@@ -100,7 +100,7 @@ kubectl create namespace dirigent
 kubectl -n dirigent create secret generic clickhouse-admin \
   --from-literal=username=admin --from-literal=password=…
 
-helm upgrade --install dirigent oci://ghcr.io/adamchol/charts/dirigent --version 0.1.26 \
+helm upgrade --install dirigent oci://ghcr.io/adamchol/charts/dirigent --version 0.2.0 \
   -n dirigent -f my-values.yaml --timeout 20m --wait --wait-for-jobs
 ```
 
@@ -140,7 +140,7 @@ WebSocket) to chlive. Expose it with:
 
 ## Letting users' hosts in
 
-Users' own machines running [`dirigent host`](../guides/hosts.md) reach dirigent's API and chlive
+Machines running [`dirigent worker up`](../guides/hosts.md) reach dirigent's API and chlive
 through the web (`/api`, `/live`), and need control's players' service too (gRPC, port 8091), which
 isn't exposed by default:
 
@@ -175,7 +175,7 @@ web:
       tailscale.com/hostname: dirigent
 ```
 
-Hosts on the tailnet then sign in at the web's address and name control's in their `host.toml`:
+Workers on the tailnet enroll at the web's address and name control's in their `worker.toml`:
 
 ```sh
 dirigent login http://dirigent.<tailnet>.ts.net       # or the web's public address

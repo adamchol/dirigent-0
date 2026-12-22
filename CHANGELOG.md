@@ -2,6 +2,22 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.2.0 (2026-12-22)
+
+### Workers and execution environments
+- Connect a machine with `dirigent worker up`. Pair through Settings or provision a one-use enrollment file. Workers have their own revocable credentials, can drain and resume, and support foreground, temporary and one-session operation.
+- Run a Nix container on an automatically selected or pinned worker using Podman or Docker. The runtime image supports Linux/amd64 and Linux/arm64. The cluster's KubeVirt runner remains available.
+- Personal workers can explicitly enable native execution. Use managed workspaces or authorized existing directories. Existing directories stay pinned, with no automatic cloning, mirroring, checkpoints, restoration or deletion. Native commands have the OS user's access and no machine limits.
+- Choose an environment in New session or change it in the composer while idle. Players can use a direct chlive route, with the web proxy as a startup fallback. Control retries lost worker leases after sleep or disconnection.
+
+### Breaking changes and upgrade
+- Upgrade control, web and CLI together. Stop legacy host sessions and services first. Replace `dirigent-host` modules and `host.toml` with [worker configuration](docs/guides/hosts.md), enroll again and reselect the environment of old host sessions. Old directories are not adopted or removed automatically.
+- Worker placement now uses an identity and an explicit runtime, not a hostname. See the [HTTP API](docs/reference/http-api.md). The chart runs the new Postgres migration on upgrade.
+- Upgrading from before 0.1.26 still requires the [offline journal cutover](docs/operating/operations.md#native-cutover).
+
+### Fixed
+- Update chlive to `bdf7be845eb2` for journal event timestamps.
+
 ## 0.1.26 (2026-12-16)
 
 ### Breaking deployment change
