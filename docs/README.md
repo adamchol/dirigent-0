@@ -24,7 +24,7 @@ New here? Read [Getting started](getting-started.md), then [Concepts](concepts.m
   secrets, and access to private GitHub repositories.
 - [Workspaces](guides/workspaces.md): sources, checkpoints, the mirror in the log, `dirigent sync`,
   and what happens when a workspace is gone.
-- [Hosts](guides/hosts.md): running your sessions on your own machines with `dirigent host`.
+- [Workers](guides/hosts.md): containers and explicit native execution with `dirigent worker up`.
 - [Importing](guides/importing.md): continuing a Claude Code or Codex session in dirigent.
 
 ## Running dirigent

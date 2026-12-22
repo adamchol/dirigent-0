@@ -155,7 +155,7 @@ impl Store {
 
     /// The connection, made again if it was lost (or never made); failing fast, with the last
     /// reason, while attempts back off (1 s, doubling to 30 s).
-    async fn db(&self) -> anyhow::Result<MappedMutexGuard<'_, Client>> {
+    pub(crate) async fn db(&self) -> anyhow::Result<MappedMutexGuard<'_, Client>> {
         let mut link = self.db.lock().await;
         if link.client.as_ref().is_some_and(Client::is_closed) {
             link.client = None;
@@ -206,14 +206,17 @@ impl Store {
         spec: &SessionSpec,
         owner: &str,
         viewers: &[String],
+        environment: Option<&str>,
+        execution: Option<&dirigent_protocol::control::Execution>,
     ) -> anyhow::Result<Put> {
+        let execution = execution.map(serde_json::to_value).transpose()?;
         let json = serde_json::to_value(spec)?;
         let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let made = tx
             .execute(
-                "INSERT INTO dirigent.sessions (id, spec) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                &[&id, &json],
+                "INSERT INTO dirigent.sessions (id, spec, environment, execution) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                &[&id, &json, &environment, &execution],
             )
             .await?;
         let put = if made == 1 {
@@ -228,7 +231,7 @@ impl Store {
             let row = tx
                 .query_one(
                     "SELECT spec, (SELECT subject FROM dirigent.session_access \
-                       WHERE session_id = $1 AND role = 'owner') \
+                       WHERE session_id = $1 AND role = 'owner'), environment, execution \
                      FROM dirigent.sessions WHERE id = $1 FOR UPDATE",
                     &[&id],
                 )
@@ -237,7 +240,10 @@ impl Store {
                 return Ok(Put::NotOwner);
             }
             let had: SessionSpec = serde_json::from_value(row.get(0))?;
-            if had != *spec {
+            if had != *spec
+                || row.get::<_, Option<&str>>(2) != environment
+                || row.get::<_, Option<serde_json::Value>>(3) != execution
+            {
                 return Ok(Put::Conflict);
             }
             Put::Exists
@@ -348,12 +354,13 @@ impl Store {
         session: Uuid,
         subject: &str,
         resume: Option<i64>,
+        reserved: bool,
     ) -> anyhow::Result<Acquire> {
         let mut db = self.db().await?;
         let tx = db.transaction().await?;
         let Some(row) = tx
             .query_opt(
-                "SELECT epoch, spec, archived IS NOT NULL FROM dirigent.sessions \
+                "SELECT epoch, spec, archived IS NOT NULL, execution IS NOT NULL FROM dirigent.sessions \
                  WHERE id = $1 FOR UPDATE",
                 &[&session],
             )
@@ -364,6 +371,11 @@ impl Store {
                 None => Acquire::Unknown,
             });
         };
+        // Even a development control accepting unreserved local players must
+        // not bypass worker placement or let a stale worker take a new lease.
+        if row.get::<_, bool>(3) && !reserved {
+            return Ok(Acquire::Lost);
+        }
         // an archived session has no lease to resume
         if row.get::<_, bool>(2) {
             return Ok(Acquire::Archived);
@@ -461,20 +473,30 @@ impl Store {
         Ok(Import::Importing)
     }
 
-    /// Where the session `id` runs: its owner, and the host they placed it on (none, the
-    /// cluster); none, if there's no such session.
-    pub async fn placement(&self, id: Uuid) -> anyhow::Result<Option<(String, Option<String>)>> {
+    pub async fn placement(&self, id: Uuid) -> anyhow::Result<Option<crate::dispatch::Placement>> {
         let row = self
             .db()
             .await?
             .query_opt(
-                "SELECT o.subject, s.environment FROM dirigent.sessions s \
+                "SELECT o.subject, s.environment, s.execution, s.resume_worker, EXISTS(SELECT FROM dirigent.session_access a WHERE a.session_id=s.id AND a.role='player' AND (a.expires_at IS NULL OR a.expires_at>now())) FROM dirigent.sessions s \
                  JOIN dirigent.session_access o ON o.session_id = s.id AND o.role = 'owner' \
                  WHERE s.id = $1",
                 &[&id],
             )
             .await?;
-        Ok(row.map(|r| (r.get(0), r.get(1))))
+        row.map(|r| {
+            Ok(crate::dispatch::Placement {
+                owner: r.get(0),
+                pin: r.get(1),
+                execution: r
+                    .get::<_, Option<serde_json::Value>>(2)
+                    .map(serde_json::from_value)
+                    .transpose()?,
+                resume: r.get(3),
+                active: r.get(4),
+            })
+        })
+        .transpose()
     }
 
     /// The session `id`'s spec has `fields` (an object: its model, effort and provider, or its
@@ -504,16 +526,18 @@ impl Store {
         Ok(Some(spec.settings()))
     }
 
-    /// Place the session `id` on its owner's host `host` (none: the cluster), for its next start.
-    pub async fn place(&self, id: Uuid, host: Option<&str>) -> anyhow::Result<()> {
-        self.db()
-            .await?
-            .execute(
-                "UPDATE dirigent.sessions SET environment = $2 WHERE id = $1",
-                &[&id, &host],
-            )
-            .await?;
-        Ok(())
+    pub async fn place(
+        &self,
+        id: Uuid,
+        host: Option<&str>,
+        execution: Option<&dirigent_protocol::control::Execution>,
+    ) -> anyhow::Result<bool> {
+        let requested = execution.map(serde_json::to_value).transpose()?;
+        Ok(self.db().await?.execute(
+            "UPDATE dirigent.sessions SET environment=$2, execution=$3, resume_worker=false, \
+             spec=CASE WHEN $3::jsonb->>'runtime'='native' THEN spec-'resources' ELSE spec END \
+             WHERE id=$1 AND NOT EXISTS (SELECT FROM dirigent.session_access WHERE session_id=$1 AND role='player')",
+            &[&id,&host,&requested]).await? == 1)
     }
 
     /// The session `id`'s importer is done: players may take it.
@@ -533,8 +557,9 @@ impl Store {
         self.db()
             .await?
             .execute(
-                "DELETE FROM dirigent.session_access \
-                 WHERE session_id = $1 AND subject = $2 AND role = 'player'",
+                "WITH released AS (DELETE FROM dirigent.session_access \
+                 WHERE session_id = $1 AND subject = $2 AND role = 'player' RETURNING session_id) \
+                 UPDATE dirigent.sessions SET resume_worker=false WHERE id IN (SELECT session_id FROM released)",
                 &[&session, &subject],
             )
             .await?;
@@ -578,8 +603,8 @@ impl Store {
             .await?
             .query(
                 "DELETE FROM dirigent.session_access WHERE role = 'player' AND expires_at < now() \
-                 AND (spawned_by IS NULL OR spawned_by = $1 OR spawned_by LIKE 'host:%') \
-                 RETURNING session_id, spawned_by IS NOT NULL",
+                 AND (spawned_by IS NULL OR spawned_by = $1 OR spawned_by LIKE 'worker:%') \
+                 RETURNING session_id, coalesce(spawned_by = $1,false)",
                 &[&runner],
             )
             .await?;
@@ -599,10 +624,16 @@ impl Store {
         let tx = db.transaction().await?;
         let found = tx
             .query_opt(
-                "SELECT archived IS NOT NULL FROM dirigent.sessions WHERE id = $1 FOR UPDATE",
+                "SELECT archived IS NOT NULL, execution IS NOT NULL OR environment IS NOT NULL FROM dirigent.sessions WHERE id = $1 FOR UPDATE",
                 &[&session],
             )
             .await?;
+        if let Some(row) = &found {
+            anyhow::ensure!(
+                row.get::<_, bool>(1) == runner.starts_with("worker:"),
+                "placement changed; retry start"
+            );
+        }
         match found.map(|r| r.get::<_, bool>(0)) {
             None => return Ok(Reserve::Unknown),
             Some(true) => return Ok(Reserve::Archived),
@@ -631,8 +662,8 @@ impl Store {
         }
         let epoch: i64 = tx
             .query_one(
-                "UPDATE dirigent.sessions SET epoch = epoch + 1 WHERE id = $1 RETURNING epoch",
-                &[&session],
+                "UPDATE dirigent.sessions SET epoch = epoch + 1, resume_worker=$2 WHERE id = $1 RETURNING epoch",
+                &[&session, &runner.starts_with("worker:")],
             )
             .await?
             .get(0);
@@ -746,7 +777,7 @@ impl Store {
         }
         tx.execute(
             "UPDATE dirigent.sessions \
-             SET archived = CASE WHEN $2 THEN coalesce(archived, now()) END WHERE id = $1",
+             SET archived = CASE WHEN $2 THEN coalesce(archived, now()) END, resume_worker=resume_worker AND NOT $2 WHERE id = $1",
             &[&id, &on],
         )
         .await?;
@@ -1399,7 +1430,7 @@ const SESSIONS: &str = "SELECT s.id, s.spec, s.epoch, p.subject, p.expires_at IS
              WHERE ss.session_id = s.id \
            UNION SELECT name FROM dirigent.user_secrets us WHERE us.subject = o.subject) n \
            ORDER BY name), \
-     (extract(epoch FROM s.archived) * 1000)::bigint, s.environment \
+     (extract(epoch FROM s.archived) * 1000)::bigint, s.environment, s.execution, p.spawned_by, s.resume_worker AND p.subject IS NULL \
      FROM dirigent.sessions s \
      JOIN dirigent.session_access me \
        ON me.session_id = s.id AND me.subject = $1 AND me.role IN ('owner', 'viewer') \
@@ -1424,6 +1455,15 @@ fn session_info(row: &Row) -> anyhow::Result<SessionInfo> {
         secrets: row.get(9),
         archived: row.get(10),
         environment: row.get(11),
+        execution: row
+            .get::<_, Option<serde_json::Value>>(12)
+            .map(serde_json::from_value)
+            .transpose()?,
+        worker: row
+            .get::<_, Option<&str>>(13)
+            .and_then(|s| s.strip_prefix("worker:"))
+            .map(str::to_owned),
+        recovering: row.get(14),
     })
 }
 

@@ -5,7 +5,7 @@
 # the layers R hasn't) and tagged with the more TAGs too. The chart is pushed to oci://R/charts,
 # its images R's at TAG: versioned TAG when that's a version (1.2.3), else its own version with
 # -TAG (0.1.0-sha-abc1234). R is ghcr.io/adamchol by default; logged in already (`skopeo login`,
-# `helm registry login`), or as $REGISTRY_USER with $REGISTRY_PASSWORD.
+# `regctl registry login`, `helm registry login`), or as $REGISTRY_USER with $REGISTRY_PASSWORD.
 
 set -euo pipefail
 
@@ -27,6 +27,7 @@ if [ -n "${REGISTRY_PASSWORD:-}" ]; then
   host=${registry%%/*}
   skopeo login "$host" -u "$REGISTRY_USER" --password-stdin <<<"$REGISTRY_PASSWORD"
   helm registry login "$host" -u "$REGISTRY_USER" --password-stdin <<<"$REGISTRY_PASSWORD"
+  regctl registry login "$host" -u "$REGISTRY_USER" --pass-stdin <<<"$REGISTRY_PASSWORD"
 fi
 
 # built where $BUILD_STORE says (e.g. ssh-ng://eu.nixbuild.net, CI's), which keeps what the
@@ -47,7 +48,7 @@ fetch() {
 }
 
 # all at once, so they build in parallel; each one's path after
-installables=(.#chart)
+installables=(.#chart .#packages.{x86_64,aarch64}-linux.runtime-image)
 for image in "${images[@]}"; do installables+=(".#$image-image"); done
 build --print-build-logs "${installables[@]}"
 for image in "${images[@]}"; do
@@ -56,6 +57,20 @@ for image in "${images[@]}"; do
   for more in "$@"; do
     skopeo --insecure-policy copy --retry-times 3 "docker://$registry/dirigent-$image:$tag" "docker://$registry/dirigent-$image:$more"
   done
+done
+
+# One runnable image for Linux engines on both architectures. Keep VM disks separate.
+runtime="$registry/dirigent-runtime"
+for system in x86_64 aarch64; do
+  json=$(fetch ".#packages.$system-linux.runtime-image")
+  skopeo --insecure-policy copy --retry-times 3 "nix:$json" "docker://$runtime:$tag-$system"
+done
+regctl index create "$runtime:$tag" --ref "$runtime:$tag-x86_64" --ref "$runtime:$tag-aarch64"
+skopeo inspect --raw "docker://$runtime:$tag" | jq -e '
+  [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]
+' >/dev/null
+for more in "$@"; do
+  skopeo --insecure-policy copy --all --retry-times 3 "docker://$runtime:$tag" "docker://$runtime:$more"
 done
 
 chart=$(fetch .#chart)

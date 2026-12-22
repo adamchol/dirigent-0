@@ -20,7 +20,7 @@
     # the chlive server: its TS client (the web's), the dev stack's server and ClickHouse; its
     # image is published as sha-<12 chars of the commit>, the chart's chlive.image (checked)
     chlive = {
-      url = "git+https://github.com/dialohq/chlive?ref=native-ingestion&rev=e09d71b71f93885af8ac6a776da7339cd59cea64";
+      url = "git+https://github.com/dialohq/chlive?ref=native-ingestion&rev=bdf7be845eb2bf38376786bc96c0d26ac5cb86d4";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-parts.follows = "flake-parts";
       inputs.dnvr.follows = "dnvr";
@@ -52,15 +52,15 @@
       ];
       imports = [ inputs.dnvr.flakeModule ];
 
-      # `dirigent host` as a service, always a user's: home-manager's (macOS and Linux), or NixOS's
+      # `dirigent worker` as a service, always a user's: home-manager's (macOS and Linux), or NixOS's
       # system unit running as a user
       flake =
         let
           self = inputs.self;
         in
         {
-          homeManagerModules.dirigent-host = import ./nix/modules/home-manager.nix { inherit self; };
-          nixosModules.dirigent-host = import ./nix/modules/nixos.nix { inherit self; };
+          homeManagerModules.dirigent-worker = import ./nix/modules/home-manager.nix { inherit self; };
+          nixosModules.dirigent-worker = import ./nix/modules/nixos.nix { inherit self; };
         };
 
       perSystem =
@@ -162,6 +162,8 @@
               name = "push-images";
               runtimeInputs = [
                 skopeo
+                pkgs.regctl
+                pkgs.jq
                 pkgs.kubernetes-helm
               ];
               text = ''exec bash ${./nix/push-images.sh} "$@"'';

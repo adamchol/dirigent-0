@@ -14,7 +14,7 @@ import { useLiveQuery } from "@chlive/client/react";
 import { AnimatePresence, motion } from "motion/react";
 import { DraftEditor, useDraft } from "./Draft.tsx";
 import { ModelForm } from "./ModelPicker.tsx";
-import { MachineForm } from "./MachineDialog.tsx";
+import { EnvironmentForm } from "./Workers.tsx";
 import { ArrowUpIcon, BoxIcon, ChevronDownIcon, CpuIcon, EyeIcon, LockIcon, MessageSquareDashedIcon, SquareIcon, UnlinkIcon, UsersIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -384,8 +384,8 @@ function Composer(props: {
   const disabled = props.closed !== null || uploads.busy || (!draft.text.trim() && !uploads.attached);
   if (!props.info) return null;
   if (props.closed) return <><Queue messages={props.queue} running={props.running} /><div className="flex items-center justify-center gap-2 p-4 text-muted-foreground">{props.closed}{props.usage}</div></>;
-  const { spec, environment } = props.info;
-  const machine = environment ?? (spec.resources ? `${spec.resources.cpu} vCPU` : "Machine");
+  const { spec, execution } = props.info;
+  const machine = props.info.recovering ? "Resuming" : execution?.runtime === "native" ? "Native" : execution ? "Container" : spec.resources ? `${spec.resources.cpu} vCPU` : "Machine";
   const popup = "w-[min(22rem,calc(100vw-1.5rem))] max-h-(--available-height) overflow-y-auto overscroll-contain rounded-xl p-4 shadow-xl";
 
   async function submit(e: React.SyntheticEvent, queued = false) {
@@ -414,14 +414,14 @@ function Composer(props: {
             </PopoverContent>
           </Popover>
           <Popover open={picker === "machine"} onOpenChange={open => setPicker(open ? "machine" : null)}>
-            <PopoverTrigger id="machine" aria-label="Change machine" title={machine} disabled={!!environment}
+            <PopoverTrigger id="machine" aria-label="Change machine" title={machine}
               className="flex max-w-36 shrink-0 items-center gap-1.5 rounded-md px-2 py-2 enabled:hover:bg-accent enabled:hover:text-strong aria-expanded:bg-accent">
               <CpuIcon className="size-3.5 shrink-0" />
               <span className="hidden truncate sm:inline">{machine}</span>
-              {!environment && <ChevronDownIcon className="size-3" />}
+              <ChevronDownIcon className="size-3" />
             </PopoverTrigger>
             <PopoverContent side="top" align="start" sideOffset={8} className={popup}>
-              <MachineForm info={props.info} who={props.who} changed={props.changed} close={() => setPicker(null)} />
+              <EnvironmentForm info={props.info} who={props.who} changed={props.changed} close={() => setPicker(null)} />
             </PopoverContent>
           </Popover>
           <span className="hidden flex-1 md:block" />

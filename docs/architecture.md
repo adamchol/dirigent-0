@@ -37,7 +37,7 @@ hosts are up) is derived, not stored.
 | **control** (`control/`) | The control plane: the HTTP API, sign-in, sessions and access, users' keys, secrets and settings (Postgres, of which it's the only writer); leases sessions to players over gRPC and starts players through a runner. |
 | **chlive** ([dialohq/chlive](https://github.com/dialohq/chlive)) | WebSocket reads and writes, authorization, a persistent native journal and asynchronous ClickHouse delivery. |
 | **web** (`web/`) | The UI, and a small server proxying `/api` to control and `/live` to chlive. |
-| **CLI** (`cli/`) | Sign-in, linking accounts, secrets, `sync`, `import`, and `host`, which runs players on users' machines (the player is a library inside it). |
+| **CLI** (`cli/`) | Sign-in, linking accounts, secrets, `sync`, `import`, and `worker`, which runs players on users' machines (the player is a library inside it). |
 | **protocol** (`protocol/`) | The events, how a log reads as a conversation (`fold`), the row format and queries, and control's types and gRPC protocol. |
 | **sync** (`sync/`) | A workspace as git commits carried in the log: written by players, checked out by the CLI. |
 
@@ -93,10 +93,12 @@ A runner starts and forgets players. control has one for the cluster, and one pe
   control runs a build VM, and session VMs kexec into the result. See [Machines and
   systems](operating/machines-and-systems.md).
 - **Local** (development): a child process per player, in a directory per session.
-- **Hosts** (`control/src/hosts.rs`): a user's `dirigent host` holds a `Host` gRPC stream, signed
-  in as the user; control sends it `Start` (session, player, epoch, token) and `Forget`, and it runs
-  `dirigent __player` processes. Hosts live only in control's memory, by user and name, while
-  connected. A session's placement (`sessions.environment`) chooses the runner at each start.
+- **Workers** (`control/src/workers.rs`, `hosts.rs`, `dispatch.rs`): each registered identity
+  opens an outbound `Host` stream. Control matches the session's runtime constraints and optional
+  worker pin to live capabilities, reserves the lease, and sends `Start`. The worker runs an OCI
+  container or, with explicit personal permission, a native process. The player independently
+  holds its lease and connects to chlive. Worker presence and available capacity are derived
+  from streams and leases. A recovery flag survives lost leases and control restarts.
 
 ## Inside a player
 

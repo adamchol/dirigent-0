@@ -1,4 +1,4 @@
-//! `dirigent host status`: what of the host runs here, and where. The service (whichever
+//! `dirigent worker status`: what of the host runs here, and where. The service (whichever
 //! installed it: `host install`, Homebrew, home-manager; NixOS's system unit), as launchd or
 //! systemd tells it; whether control has the host connected; the players running (from the
 //! process list: each is `dirigent __player --session …`), and the sessions' directories kept
@@ -16,8 +16,8 @@ use crate::api::Api;
 
 /// The labels the host's launchd agent has, by what installed it.
 const AGENTS: [(&str, &str); 3] = [
-    (LABEL, "dirigent host install"),
-    ("org.nix-community.home.dirigent-host", "home-manager"),
+    (LABEL, "dirigent worker up"),
+    ("org.nix-community.home.dirigent-worker", "home-manager"),
     ("homebrew.mxcl.dirigent", "Homebrew"),
 ];
 /// The system daemons earlier versions installed (`host install --system`, nix-darwin), which
@@ -97,11 +97,14 @@ pub async fn status(http: reqwest::Client) -> anyhow::Result<Status> {
     // the config the running service reads (NixOS's is in /etc), else the CLI's
     let config_path = services
         .iter()
-        .find_map(|s| s.env.get("DIRIGENT_HOST_CONFIG").map(PathBuf::from))
+        .find_map(|s| s.env.get("DIRIGENT_WORKER_CONFIG").map(PathBuf::from))
         .map_or_else(super::config_path, Ok)?;
     let config = Config::load(&config_path)?;
-    let name = super::name(&config).await;
-    let (connection, repos) = from_control(http, &name).await;
+    let (id, name) = match super::enroll::local()? {
+        Some((id, name)) => (Some(id), name),
+        None => (None, super::name(&config).await),
+    };
+    let (connection, repos) = from_control(http, id.as_deref(), &name).await;
     let ps = service::output("ps", &["-ax", "-o", "pid=,user=,etime=,args="])
         .await
         .unwrap_or_default();
@@ -303,7 +306,11 @@ fn players(ps: &str) -> Vec<Running> {
 
 /// Whether control has the host `name` connected (as you see it), and your sessions'
 /// repositories.
-async fn from_control(http: reqwest::Client, name: &str) -> (Connection, HashMap<String, String>) {
+async fn from_control(
+    http: reqwest::Client,
+    worker: Option<&str>,
+    name: &str,
+) -> (Connection, HashMap<String, String>) {
     let mut connection = Connection {
         name: name.into(),
         connected: None,
@@ -319,9 +326,13 @@ async fn from_control(http: reqwest::Client, name: &str) -> (Connection, HashMap
     };
     match api.get::<serde_json::Value>("/environments").await {
         Ok(env) => {
-            let host = env["hosts"]
-                .as_array()
-                .and_then(|hs| hs.iter().find(|h| h["name"] == name));
+            let host = env["workers"].as_array().and_then(|hs| {
+                hs.iter().find(|h| {
+                    worker.map_or_else(|| h["name"] == name, |id| h["id"] == id)
+                        && h["mine"] == true
+                        && h["online"] == true
+                })
+            });
             connection.connected = Some(host.is_some());
             connection.version = host.and_then(|h| h["version"].as_str().map(str::to_string));
         }
@@ -422,8 +433,8 @@ pub fn render(s: &Status) -> String {
     if current.is_empty() {
         let _ = writeln!(
             out,
-            "  none installed: `dirigent host install`, `brew services start dirigent`, or \
-             home-manager's services.dirigent-host"
+            "  none installed: `dirigent worker up`, `brew services start dirigent`, or \
+             home-manager's services.dirigent-worker"
         );
     }
     for x in &s.services {
@@ -458,7 +469,7 @@ pub fn render(s: &Status) -> String {
             let _ = writeln!(
                 out,
                 "    an earlier version's system daemon, outside your login session: remove it \
-                 (nix-darwin: drop services.dirigent-host; else `sudo launchctl bootout \
+                 (nix-darwin: drop services.dirigent-worker; else `sudo launchctl bootout \
                  system/{}` and delete its file)",
                 x.name
             );
@@ -537,9 +548,9 @@ mod tests {
             \tpath = /Users/adam/Library/LaunchAgents/dev.dirigent.host.plist\n\
             \tstate = running\n\
             \targuments = {\n\t\t/opt/homebrew/bin/dirigent\n\t\thost\n\t}\n\
-            \tstdout path = /Users/adam/Library/Logs/dirigent-host.log\n\
+            \tstdout path = /Users/adam/Library/Logs/dirigent-worker.log\n\
             \tdefault environment = {\n\t\tPATH => /usr/bin:/bin\n\t}\n\
-            \tenvironment = {\n\t\tDIRIGENT_HOST_CONFIG => /etc/dirigent/host.toml\n\t}\n\
+            \tenvironment = {\n\t\tDIRIGENT_WORKER_CONFIG => /etc/dirigent/worker.toml\n\t}\n\
             \tusername = adam\n\
             \tpid = 4312\n\
             \tlast exit code = 78: EX_CONFIG\n\
@@ -556,11 +567,11 @@ mod tests {
         );
         assert_eq!(
             s.log.as_deref(),
-            Some("/Users/adam/Library/Logs/dirigent-host.log")
+            Some("/Users/adam/Library/Logs/dirigent-worker.log")
         );
         assert_eq!(
-            s.env.get("DIRIGENT_HOST_CONFIG").map(String::as_str),
-            Some("/etc/dirigent/host.toml")
+            s.env.get("DIRIGENT_WORKER_CONFIG").map(String::as_str),
+            Some("/etc/dirigent/worker.toml")
         );
         // the default environment's isn't its own
         assert!(!s.env.contains_key("PATH"));
@@ -569,15 +580,15 @@ mod tests {
     #[test]
     fn systemd_tells_a_units_state_or_that_it_isnt_there() {
         let text = "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=812\n\
-            ExecMainStatus=0\nFragmentPath=/etc/systemd/system/dirigent-host.service\n\
+            ExecMainStatus=0\nFragmentPath=/etc/systemd/system/dirigent-worker.service\n\
             User=adam\nEnvironment=PATH=/run/current-system/sw/bin \
-            DIRIGENT_HOST_CONFIG=/etc/dirigent/host.toml\n";
+            DIRIGENT_WORKER_CONFIG=/etc/dirigent/worker.toml\n";
         let s = systemd(text, "systemd system unit").unwrap();
         assert_eq!(
             (s.state.as_str(), s.pid, s.user.as_deref()),
             ("active (running)", Some(812), Some("adam"))
         );
-        assert_eq!(s.env["DIRIGENT_HOST_CONFIG"], "/etc/dirigent/host.toml");
+        assert_eq!(s.env["DIRIGENT_WORKER_CONFIG"], "/etc/dirigent/worker.toml");
         let stopped = systemd(
             "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\nUser=\n",
             "systemd user unit",
@@ -595,7 +606,7 @@ mod tests {
 
     #[test]
     fn the_players_are_found_in_the_process_list() {
-        let ps = "  4312 adam     01:02:03 /opt/homebrew/bin/dirigent host run\n\
+        let ps = "  4312 adam     01:02:03 /opt/homebrew/bin/dirigent worker run\n\
             \x20 5120 adam  1-02:00:01 /opt/homebrew/bin/dirigent __player --session 3f2a \
             --player-id p1 --workdir /Users/adam/dirigent/3f2a/workspace --state-dir x\n\
             \x20 5200 adam     00:05 vim __player --session nope\n";
@@ -639,17 +650,17 @@ mod tests {
                 Service {
                     kind: "launchd agent".into(),
                     name: LABEL.into(),
-                    by: Some("dirigent host install".into()),
+                    by: Some("dirigent worker up".into()),
                     file: Some("/x/dev.dirigent.host.plist".into()),
                     state: "running".into(),
                     pid: Some(4312),
                     last_exit: Some("0".into()),
-                    log: Some("/x/dirigent-host.log".into()),
+                    log: Some("/x/dirigent-worker.log".into()),
                     ..Default::default()
                 },
                 Service {
                     kind: "launchd daemon".into(),
-                    name: "org.nixos.dirigent-host".into(),
+                    name: "org.nixos.dirigent-worker".into(),
                     state: "spawn scheduled".into(),
                     last_exit: Some("78: EX_CONFIG".into()),
                     user: Some("adam".into()),
@@ -681,8 +692,8 @@ mod tests {
         };
         let text = render(&s);
         for want in [
-            "  launchd agent dev.dirigent.host (dirigent host install): running, pid 4312\n",
-            "  launchd daemon org.nixos.dirigent-host: spawn scheduled, as adam, last exit 78: \
+            "  launchd agent dev.dirigent.host (dirigent worker up): running, pid 4312\n",
+            "  launchd daemon org.nixos.dirigent-worker: spawn scheduled, as adam, last exit 78: \
              EX_CONFIG\n",
             "    an earlier version's system daemon",
             "  macbook: connected, dirigent 0.1.12+abc\n",

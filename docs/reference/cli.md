@@ -61,23 +61,27 @@ See [Workspaces](../guides/workspaces.md#following-a-workspace-dirigent-sync).
 `dirigent import claude-code|codex [session]` with `--dir`, `--model`, `--effort`, `--provider`,
 `--dry-run`, `--again`, `--no-redact`, `--chlive`. See [Importing](../guides/importing.md).
 
-### Hosts
+### Workers
 
 | Command | |
 |---|---|
-| `dirigent host run` | Run the host in the foreground. |
-| `dirigent host install` | Install and start it as your service: a launchd agent in your login session (macOS), or a lingering systemd user unit (Linux). As you, never with `sudo`. |
-| `dirigent host uninstall` | Stop and remove it. Running players go on. |
-| `dirigent host status [--json]` | What runs here: its service (whichever installed it), whether dirigent has it connected, the sessions running here and the directories kept, the last warnings and errors in its log. |
+| `dirigent worker up [--url URL] [--enrollment-file FILE]` | Enroll and install a user service. `--foreground` runs here, `--temporary` keeps no credential, `--once` accepts one session. |
+| `dirigent worker up --native [--no-container] [--allow PATH … \| --allow-all]` | Explicitly allow personal native execution and optionally existing directories. |
+| `dirigent worker down` | Stop and remove the CLI-installed service. |
+| `dirigent worker status [--json]` | Local service, native processes, directories and recent problems. |
+| `dirigent worker list` | Visible worker IDs and availability. |
+| `dirigent worker grant FILE [--shared]` | Issue a one-use enrollment file. |
+| `dirigent worker drain\|resume\|revoke ID` | Manage a registered worker. |
+| `dirigent worker logout` | Remove the local worker credential, not the registration. |
 
-See [Hosts](../guides/hosts.md).
+See [Workers](../guides/hosts.md).
 
 ## Files
 
 | File | |
 |---|---|
 | `~/.config/dirigent/credentials.json` | Your sign-in: the API's address and a Google refresh token (or, declared, your subject). Mode 0600. `$DIRIGENT_CREDENTIALS` overrides; `$XDG_CONFIG_HOME` is honored. |
-| `~/.config/dirigent/host.toml` | The host's config ([Hosts](../guides/hosts.md#configuration)). `$DIRIGENT_HOST_CONFIG` overrides. |
+| `~/.config/dirigent/worker.toml` | The host's config ([Hosts](../guides/hosts.md#configuration)). `$DIRIGENT_WORKER_CONFIG` overrides. |
 | `~/.cache/dirigent/sync/` | `sync`'s git repositories, one per session and folder (`$XDG_CACHE_HOME` is honored). |
 
 ## Environment
@@ -85,10 +89,10 @@ See [Hosts](../guides/hosts.md).
 | Variable | |
 |---|---|
 | `DIRIGENT_CREDENTIALS` | The credentials file. |
-| `DIRIGENT_HOST_CONFIG` | The host's config. |
+| `DIRIGENT_WORKER_CONFIG` | The host's config. |
 | `DIRIGENT_CHLIVE` | chlive's address for `sync` and `import`. |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Where `import` finds Claude Code's and Codex's sessions. |
-| `RUST_LOG` | Logging, for `host run` (default `dirigent=info`). |
+| `RUST_LOG` | Logging, for `worker run` (default `dirigent=info`). |
 
 ## How it authenticates
 

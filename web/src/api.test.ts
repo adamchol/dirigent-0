@@ -1,6 +1,19 @@
 import { expect, test } from "bun:test";
 
-import { onGithub } from "./api.ts";
+import { onGithub, placements, type Worker } from "./api.ts";
+
+test("automatic placement is only for containers, and native requires an online personal worker", () => {
+  const personal: Worker = { id: "mac", name: "studio", mine: true, shared: false, online: true, native: true,
+    temporary: false, draining: false, busy: 0, slots: 2 };
+  const shared = { ...personal, id: "builder", mine: false, shared: true, container: true };
+  const list = (workers: Worker[]) => placements({ cluster: null, workers, admin: false }).map(c => c.placement);
+  expect(list([personal, shared])).toEqual([
+    { execution: { runtime: "container" } },
+    { environment: "mac", execution: { runtime: "native" } },
+    { environment: "builder", execution: { runtime: "container" } },
+  ]);
+  expect(list([{ ...personal, online: false }, { ...shared, draining: true }])).toEqual([]);
+});
 
 test("github.com repositories are told from other URLs as control tells them", () => {
   for (const url of [

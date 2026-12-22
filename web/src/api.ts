@@ -51,6 +51,9 @@ export interface SessionInfo {
   archived?: number | null;
   /** Where its owner placed it: one of their hosts, by name; none, the cluster. */
   environment?: string | null;
+  execution?: Execution;
+  worker?: string;
+  recovering?: boolean;
 }
 
 /** How control knows its callers (`GET /auth`). */
@@ -97,7 +100,7 @@ export async function token(who: Who): Promise<string> {
 export type State = "active" | "away" | "idle";
 
 export function state(s: SessionInfo): State {
-  return !s.player ? "idle" : s.player.attached ? "active" : "away";
+  return s.recovering ? "away" : !s.player ? "idle" : s.player.attached ? "active" : "away";
 }
 
 export function part(s: SessionInfo): Part {
@@ -140,8 +143,8 @@ export async function sessions(who: Who): Promise<SessionInfo[]> {
 
 /** Make the session `id`, `who`'s (or find it, with the same spec): on their host `environment`,
  * or the cluster. */
-export async function put(who: Who, id: string, spec: Partial<SessionSpec>, start: boolean, environment?: string | null) {
-  await call(who, "PUT", `/sessions/${id}`, { ...spec, start, ...(environment ? { environment } : {}) });
+export async function put(who: Who, id: string, spec: Partial<SessionSpec>, start: boolean, placement?: Placement) {
+  await call(who, "PUT", `/sessions/${id}`, { ...spec, start, ...placement });
 }
 
 /** A session's model, effort and provider: what of its spec can change while it lives. */
@@ -174,8 +177,8 @@ export async function setMachine(who: Who, id: string, resources: Partial<Resour
 }
 
 /** Place the session on `who`'s host `host` (none: the cluster), for its next start. */
-export async function placeOn(who: Who, id: string, host: string | null) {
-  await call(who, "PUT", `/sessions/${id}/environment`, { host });
+export async function placeOn(who: Who, id: string, { environment, execution }: Placement) {
+  await call(who, "PUT", `/sessions/${id}/environment`, { host: environment, execution });
 }
 
 export async function start(who: Who, id: string) {
@@ -220,6 +223,7 @@ export function title(s: SessionInfo, named?: Named): string {
 /** Where a session works: its repository (and ref), or what it is without one. */
 export function place(s: SessionInfo): string {
   if (part(s) === "dirigent") return "Dirigent";
+  if (s.execution?.directory) return s.execution.directory.split("/").filter(Boolean).at(-1) ?? "/";
   const git = s.spec.source?.git;
   if (!git) return "Empty workspace";
   return git.ref ? `${repo(git.url)}@${git.ref}` : repo(git.url);
@@ -337,33 +341,70 @@ export async function machines(who: Who): Promise<Machines> {
   return (await call(who, "GET", "/machines")).json();
 }
 
-/** One of the user's hosts (`dirigent host`), connected now. */
-export interface Host {
+export type Execution = { runtime: "native" | "container"; directory?: string; arch?: string; labels?: string[] };
+export type Placement = { environment?: string | null; execution?: Execution };
+export interface Worker {
+  id: string;
   name: string;
-  os: string;
-  arch: string;
-  cpus: number;
-  memory: number;
-  labels: string[];
-  slots: number;
-  version: string;
+  online: boolean;
+  mine: boolean;
+  shared: boolean;
+  draining: boolean;
+  temporary: boolean;
+  busy: number;
+  os?: string;
+  arch?: string;
+  labels?: string[];
+  slots?: number;
+  native?: boolean;
+  container?: boolean;
+  directories?: boolean;
+  version?: string;
+  free?: Resources;
+  once?: boolean;
 }
 
-/** Where `who`'s sessions can run: the cluster (when control runs players there, its machines)
- * and their hosts connected now. */
 export interface Environments {
   cluster: Machines | null;
-  hosts: Host[];
+  workers: Worker[];
+  admin: boolean;
+}
+
+export function placementKey(p: Placement) {
+  return p.execution ? `${p.execution.runtime}:${p.environment ?? ""}` : "cluster";
+}
+
+export function placements(env: Environments) {
+  const options: { value: string; label: string; placement: Placement }[] = [];
+  if (env.cluster) options.push({ value: "cluster", label: "Cluster", placement: {} });
+  const online = env.workers.filter(w => w.online && !w.draining);
+  if (online.some(w => w.container)) {
+    options.push({ value: "container:", label: "Container · Automatic", placement: { execution: { runtime: "container" } } });
+  }
+  for (const w of online) {
+    for (const runtime of ["container", "native"] as const) {
+      if (!w[runtime] || (runtime === "native" && (!w.mine || w.shared))) continue;
+      const placement = { execution: { runtime }, environment: w.id };
+      const duplicate = online.some(other => w.id !== other.id && w.name === other.name);
+      const name = duplicate ? `${w.name} (${w.id.slice(0, 6)})` : w.name;
+      const label = `${runtime === "native" ? "Native" : "Container"} · ${name}${w.shared ? " (shared)" : ""}`;
+      options.push({ value: placementKey(placement), label, placement });
+    }
+  }
+  return options;
 }
 
 export async function environments(who: Who): Promise<Environments> {
-  return (await call(who, "GET", "/environments")).json();
+  return (await call(who, "GET", "/workers")).json();
 }
 
-/** A host as a line: its name, system and what it has. */
-export function hostLine(h: Host): string {
-  const system = h.os === "macos" ? "macOS" : h.os === "linux" ? "Linux" : h.os;
-  return [h.name, `${system} ${h.arch}`, ...h.labels].join(" · ");
+export async function approveWorker(who: Who, proof: string) {
+  await call(who, "POST", "/workers/grants", { proof });
+}
+
+export async function updateWorker(who: Who, id: string, draining: boolean | null) {
+  if (draining === null) await call(who, "DELETE", `/workers/${id}`);
+  else await call(who, "PUT", `/workers/${id}`, { draining });
 }
 
 /** One of the install's pods (in Kubernetes), as `GET /about` tells it. */

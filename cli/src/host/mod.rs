@@ -1,10 +1,7 @@
-//! `dirigent host`: this machine as a place where your sessions run. The daemon (`host run`)
-//! connects to control as you, says what the machine is, and runs a player for each session
-//! control starts here (a session you placed on this host), each in a directory of its own
-//! under the host's roots: `<root>/<session>/{workspace,state}`. It's there for as long as it's
-//! connected; control keeps nothing of it. Players run as this binary (`dirigent __player`),
-//! each in a process of its own that outlives the daemon: it holds its session's lease, not the
-//! daemon. `host install` makes the daemon a service of the system's ([`service`]).
+//! Outbound worker. Every player takes its own lease and connects directly to chlive.
+//! Only managed directories under the worker's roots may be removed by Forget.
+pub mod enroll;
+mod runtime;
 
 pub mod service;
 pub mod status;
@@ -27,7 +24,7 @@ use crate::api::Api;
 /// The longest wait before connecting again.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// What the host is and where it runs players, from `host.toml`.
+/// What the host is and where it runs players, from `worker.toml`.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -52,6 +49,23 @@ pub struct Config {
     pub environment: Option<String>,
     /// More of the players' arguments (see `dirigent __player --help`).
     pub player_args: Vec<String>,
+    pub enrollment_file: Option<PathBuf>,
+    pub native: bool,
+    pub no_container: bool,
+    pub allow_all: bool,
+    pub allow: Vec<PathBuf>,
+    pub engine: Option<String>,
+    pub image: Option<String>,
+    pub disk: Option<u32>,
+    pub cpu: Option<u32>,
+    pub memory: Option<u32>,
+    pub kopia_token_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub once: bool,
+    #[serde(skip)]
+    pub temporary: bool,
+    #[serde(skip)]
+    pub scope: String,
 }
 
 /// Where the host reaches dirigent.
@@ -105,7 +119,11 @@ impl Config {
     }
 
     pub fn slots(&self) -> u32 {
-        self.slots.unwrap_or(2).max(1)
+        if self.once {
+            1
+        } else {
+            self.slots.unwrap_or(2).max(1)
+        }
     }
 
     /// The roots, `~` expanded; by default `~/dirigent`.
@@ -125,13 +143,15 @@ fn expand(path: &Path) -> PathBuf {
     }
 }
 
-/// The config's path: `$DIRIGENT_HOST_CONFIG`, or `dirigent/host.toml` beside the credentials.
+/// The config's path: `$DIRIGENT_HOST_CONFIG`, or `dirigent/worker.toml` beside the credentials.
 pub fn config_path() -> anyhow::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("DIRIGENT_HOST_CONFIG") {
+    if let Some(path) = std::env::var_os("DIRIGENT_WORKER_CONFIG")
+        .or_else(|| std::env::var_os("DIRIGENT_HOST_CONFIG"))
+    {
         return Ok(PathBuf::from(path));
     }
     let creds = crate::credentials::path()?;
-    Ok(creds.with_file_name("host.toml"))
+    Ok(creds.with_file_name("worker.toml"))
 }
 
 /// The host's name, how sessions are placed on it: the config's, or this machine's.
@@ -235,17 +255,23 @@ impl Machine {
 
 /// The host's players: running, by session.
 #[derive(Default)]
-struct Players(Mutex<HashMap<String, u32>>);
+struct Players(
+    Mutex<HashMap<String, PathBuf>>,
+    std::sync::atomic::AtomicBool,
+);
 
 impl Players {
+    fn accepted(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn running(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 }
 
 /// Run the host until it's stopped: connected to control, and again when the connection breaks.
-pub async fn run(mut api: Api, config: Config) -> anyhow::Result<()> {
-    let endpoints = config.endpoints(&api.creds.api)?;
+pub async fn run(token: String, mut config: Config, endpoints: Endpoints) -> anyhow::Result<()> {
+    config.prepare().await?;
     let roots = config.roots();
     for root in &roots {
         std::fs::create_dir_all(root).with_context(|| format!("making {}", root.display()))?;
@@ -255,12 +281,30 @@ pub async fn run(mut api: Api, config: Config) -> anyhow::Result<()> {
         name = machine.name,
         system = machine.system,
         players = endpoints.players,
-        "host starting"
+        "worker starting"
     );
     let players: Arc<Players> = Default::default();
     let mut backoff = Duration::from_millis(500);
     loop {
-        let connected = connect(&mut api, &config, &endpoints, &roots, &machine, &players).await;
+        let connected = connect(&token, &config, &endpoints, &roots, &machine, &players).await;
+        if config.once && players.accepted() {
+            while players.running() > 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            return Ok(());
+        }
+        if let Err(e) = &connected {
+            if e.downcast_ref::<tonic::Status>().is_some_and(|s| {
+                matches!(
+                    s.code(),
+                    tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+                )
+            }) {
+                anyhow::bail!(
+                    "worker authorization failed: {e}; run dirigent worker logout and enroll again"
+                );
+            }
+        }
         match connected {
             Ok(()) => {
                 warn!("control ended the call: connecting again");
@@ -275,7 +319,7 @@ pub async fn run(mut api: Api, config: Config) -> anyhow::Result<()> {
 
 /// One connection, until it ends.
 async fn connect(
-    api: &mut Api,
+    token: &str,
     config: &Config,
     endpoints: &Endpoints,
     roots: &[PathBuf],
@@ -287,12 +331,20 @@ async fn connect(
         name: machine.name.clone(),
         os: machine.os.into(),
         arch: machine.arch.into(),
-        cpus: machine.cpus,
-        memory: machine.memory,
+        cpus: config.cpu.unwrap_or(machine.cpus),
+        memory: config.memory.unwrap_or(machine.memory),
+        disk: config.disk.unwrap_or(100),
+        native: config.native,
+        directories: config.native && (config.allow_all || !config.allow.is_empty()),
+        container: !config.no_container,
+        image_cached: config.cached().await,
+        once: config.once,
+        temporary: config.temporary,
+        checkpoints: config.kopia_token_file.is_some(),
         labels: config.labels.clone(),
         slots: config.slots(),
         version: dirigent_player::version().into(),
-        sessions: sessions(roots),
+        sessions: sessions(roots, &config.scope),
     };
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     tx.send(pb::FromHost {
@@ -301,13 +353,10 @@ async fn connect(
     .await
     .expect("the receiver is here");
     let mut call = tonic::Request::new(ReceiverStream::new(rx));
-    let (header, value) = api.caller().await?;
-    call.metadata_mut().insert(header, value.parse()?);
-    let mut inbound = PlayersClient::new(channel)
-        .host(call)
-        .await
-        .map_err(|s| anyhow::anyhow!("{}", s.message()))?
-        .into_inner();
+    let mut credential = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))?;
+    credential.set_sensitive(true);
+    call.metadata_mut().insert("authorization", credential);
+    let mut inbound = PlayersClient::new(channel).host(call).await?.into_inner();
     info!("connected");
     while let Some(msg) = inbound.message().await? {
         match msg.msg {
@@ -317,6 +366,7 @@ async fn connect(
                         .map_err(|e| format!("{e:#}")),
                     false => Err(format!("the host is full ({} players)", config.slots())),
                 };
+                let done = config.once && answer.is_ok();
                 let msg = match answer {
                     Ok(()) => pb::from_host::Msg::Started(pb::Started {
                         session: start.session,
@@ -332,9 +382,16 @@ async fn connect(
                     }
                 };
                 let _ = tx.send(pb::FromHost { msg: Some(msg) }).await;
+                if done {
+                    // Finish the outbound half so the final Started reaches control
+                    // before we drop the RPC; do not accept another Start.
+                    drop(tx);
+                    let _ = tokio::time::timeout(Duration::from_secs(3), inbound.message()).await;
+                    return Ok(());
+                }
             }
             Some(pb::to_host::Msg::Forget(forget)) => {
-                forget_session(&forget.session, roots, players)
+                forget_session(&forget.session, roots, players, &config.scope)
             }
             None => {}
         }
@@ -343,8 +400,12 @@ async fn connect(
 }
 
 /// The sessions whose directories the roots have.
-fn sessions(roots: &[PathBuf]) -> Vec<String> {
-    workspaces(roots).into_iter().map(|(id, _)| id).collect()
+fn sessions(roots: &[PathBuf], scope: &str) -> Vec<String> {
+    workspaces(roots)
+        .into_iter()
+        .filter(|(_, path)| runtime::in_scope(path, scope))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// The sessions' directories under `roots`: by session.
@@ -356,7 +417,7 @@ pub fn workspaces(roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_uuid(&name) && entry.path().is_dir() {
+            if is_uuid(&name) && runtime::managed(&entry.path()) {
                 found.push((name, entry.path()));
             }
         }
@@ -412,41 +473,42 @@ fn spawn(
         "{:?} isn't a session",
         start.session
     );
-    let dir = directory(&start.session, roots);
-    for sub in ["workspace", "state"] {
-        std::fs::create_dir_all(dir.join(sub))
-            .with_context(|| format!("making {}", dir.join(sub).display()))?;
+    let (dir, workdir) = runtime::workspace(start, config, roots)?;
+    {
+        let active = players.0.lock().unwrap();
+        anyhow::ensure!(
+            !active.contains_key(&start.session)
+                && !active
+                    .values()
+                    .any(|d| d.starts_with(&workdir) || workdir.starts_with(d)),
+            "workspace already in use"
+        );
     }
-    let environment = dir.join("environment.md");
-    std::fs::write(&environment, machine.environment(config))?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("player.log"))
         .with_context(|| format!("opening {}/player.log", dir.display()))?;
-    let me = std::env::current_exe().context("finding this binary")?;
-    let mut cmd = tokio::process::Command::new(&me);
-    cmd.arg(crate::PLAYER)
-        .args(["--session", &start.session])
+    let mut cmd = runtime::command(start, config, machine, &dir, &workdir)?;
+    if config.chlive.is_some() {
+        if let Some(origin) = endpoints.api.strip_suffix("/api") {
+            let proxy = format!("{}/live", origin.replacen("http", "ws", 1));
+            if proxy != endpoints.chlive {
+                cmd.args(["--chlive-fallback", &proxy]);
+            }
+        }
+    }
+    cmd.args(["--session", &start.session])
         .args(["--player-id", &start.player])
         .args(["--epoch", &start.epoch.to_string()])
         .args(["--control-url", &endpoints.players])
         .args(["--control-http", &endpoints.api])
         .args(["--chlive-url", &endpoints.chlive])
-        .arg("--workdir")
-        .arg(dir.join("workspace"))
-        .arg("--state-dir")
-        .arg(dir.join("state"))
-        .arg("--environment")
-        .arg(&environment)
-        .args(["--environment-name", &machine.label()])
+        .args([
+            "--environment-name",
+            &format!("{} · {}", machine.label(), start.runtime),
+        ])
         .args(&config.player_args)
-        .env_clear()
-        .envs(
-            PASSED_ON
-                .iter()
-                .filter_map(|k| Some((k, std::env::var_os(k)?))),
-        )
         // in its environment, not its command line, which others may see
         .env("DIRIGENT_LEASE_TOKEN", &start.token)
         .stdin(Stdio::null())
@@ -454,9 +516,7 @@ fn spawn(
         .stderr(log)
         // its own process group: stopping the daemon leaves it running, holding its lease
         .process_group(0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("running {}", me.display()))?;
+    let mut child = cmd.spawn().context("starting player")?;
     let pid = child.id().unwrap_or_default();
     info!(
         session = start.session,
@@ -465,10 +525,17 @@ fn spawn(
         "player started"
     );
     let session = start.session.clone();
-    players.0.lock().unwrap().insert(session.clone(), pid);
+    players
+        .0
+        .lock()
+        .unwrap()
+        .insert(session.clone(), workdir.clone());
+    players.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    let disk = start.disk;
+    let engine = config.engine.clone();
     let players = players.clone();
     tokio::spawn(async move {
-        let status = child.wait().await;
+        let status = runtime::wait(&mut child, &session, engine, &workdir, disk).await;
         players.0.lock().unwrap().remove(&session);
         match status {
             Ok(s) if s.success() => info!(session, "player exited"),
@@ -480,12 +547,15 @@ fn spawn(
 }
 
 /// Remove what the host has of `session`, unless its player runs here still.
-fn forget_session(session: &str, roots: &[PathBuf], players: &Players) {
+fn forget_session(session: &str, roots: &[PathBuf], players: &Players, scope: &str) {
     if !is_uuid(session) || players.0.lock().unwrap().contains_key(session) {
         return;
     }
     for root in roots {
         let dir = root.join(session);
+        if !runtime::in_scope(&dir, scope) {
+            continue;
+        }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => info!(session, "forgot the session"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -561,12 +631,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = "6f1c1a52-4a32-4c47-9b0f-0f1e3c7d9a10";
         std::fs::create_dir_all(tmp.path().join(s)).unwrap();
+        std::fs::write(tmp.path().join(s).join(".dirigent"), b"server-a").unwrap();
         std::fs::create_dir_all(tmp.path().join("other")).unwrap();
         let roots = vec![tmp.path().to_path_buf()];
-        assert_eq!(sessions(&roots), [s]);
-        forget_session(s, &roots, &Players::default());
-        assert!(sessions(&roots).is_empty() && tmp.path().join("other").exists());
-        forget_session("../other", &roots, &Players::default());
+        assert!(sessions(&roots, "server-b").is_empty());
+        forget_session(s, &roots, &Players::default(), "server-b");
+        assert_eq!(sessions(&roots, "server-a"), [s]);
+        forget_session(s, &roots, &Players::default(), "server-a");
+        assert!(sessions(&roots, "server-a").is_empty() && tmp.path().join("other").exists());
+        forget_session("../other", &roots, &Players::default(), "server-a");
         assert!(tmp.path().join("other").exists());
     }
 

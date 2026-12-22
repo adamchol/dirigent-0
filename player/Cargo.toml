@@ -11,7 +11,7 @@ path = "src/main.rs"
 dirigent-protocol = { path = "../protocol" }
 dirigent-sync = { path = "../sync" }
 genai = "=0.7.4"
-chlive-client = { git = "https://github.com/dialohq/chlive", rev = "e09d71b71f93885af8ac6a776da7339cd59cea64" }
+chlive-client = { git = "https://github.com/dialohq/chlive", rev = "bdf7be845eb2bf38376786bc96c0d26ac5cb86d4" }
 tonic = { version = "0.14", features = ["tls-aws-lc", "tls-webpki-roots"] }
 tokio-stream = "0.1"
 uuid = { version = "1", features = ["v4"] }

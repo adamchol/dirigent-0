@@ -159,6 +159,77 @@ in
       config.Env = [ "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" ];
     };
 
+  # Runnable OCI image, distinct from KubeVirt's player disk. Nix runs locally,
+  # without a daemon, nested namespaces, host store, or a privileged container.
+  runtime =
+    let
+      root = env "dirigent-runtime-root" (
+        with pkgs;
+        [
+          bashInteractive
+          coreutils
+          cacert
+          curl
+          git
+          gnugrep
+          gnused
+          gnutar
+          gzip
+          findutils
+          jq
+          ripgrep
+          nix
+          kopia
+          openssh
+          which
+        ]
+      );
+      files = pkgs.runCommand "dirigent-runtime-files" { } ''
+        mkdir -p $out/{etc/nix,root,tmp,workspace,var/lib/dirigent,usr/bin}
+        ln -s /bin/env $out/usr/bin/env
+        echo 'root:x:0:0:root:/root:/bin/bash' > $out/etc/passwd
+        echo 'root:x:0:' > $out/etc/group
+        printf 'experimental-features = nix-command flakes\nbuild-users-group =\nsandbox = false\n' > $out/etc/nix/nix.conf
+        echo '- You run in a Linux container with Nix. Use nix shell or the project flake for tools. Only /workspace persists.' > $out/etc/environment.md
+      '';
+    in
+    image "runtime" {
+      layers = [
+        (buildLayer {
+          copyToRoot = [ root ];
+          maxLayers = 8;
+        })
+      ];
+      copyToRoot = [ files ];
+      perms = [
+        {
+          path = files;
+          regex = "/tmp$";
+          mode = "1777";
+        }
+        {
+          path = files;
+          regex = "/(root|workspace|var/lib/dirigent)$";
+          mode = "0755";
+        }
+      ];
+      initializeNixDatabase = true;
+      config = {
+        Entrypoint = [ (lib.getExe dirigent.player) ];
+        WorkingDir = "/workspace";
+        Env = [
+          "PATH=/bin"
+          "HOME=/root"
+          "USER=root"
+          "SHELL=/bin/bash"
+          "NIX_REMOTE=local"
+          "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          "DIRIGENT_ENVIRONMENT=/etc/environment.md"
+          "DIRIGENT_VERSION=${stamp}"
+        ];
+      };
+    };
+
   # KubeVirt's containerDisk: the disk image at /disk, readable by its qemu (uid 107)
   player-vm = image "player-vm" {
     layers = [ (buildLayer { copyToRoot = [ playerDisk ]; }) ];

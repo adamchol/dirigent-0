@@ -125,9 +125,7 @@ own; with **Keep this name** on, the agent stops renaming it until you turn it o
 
 ## Moving it
 
-A session runs on the cluster, or on one of your [hosts](hosts.md). **Runs on** in an idle session's
-menu (or `PUT /sessions/{id}/environment {"host": "name"}`, `null` for the cluster) moves it for its
-next start. It takes its conversation and files along; the agent is told it moved.
+Use the machine button in the composer to move an idle managed session between the cluster and [workers](hosts.md). The conversation and mirrored files follow it. A native session in an existing directory stays on its original machine.
 
 ## Archiving and deleting
 

@@ -27,14 +27,10 @@ service Players {
   // current): the player must stop. A broken call is made again.
   rpc Wait(WaitRequest) returns (stream Assigned);
 
-  // A host's (`dirigent host`): a machine of a user's, which runs players for that user's
-  // sessions placed on it. The call is made as that user (`authorization: Bearer <token>`
-  // metadata, as control's API takes; in declared auth, `dirigent-user`), and held while the
-  // host runs: it's connected for as long as the call is open, which is all control knows of it.
-  // The host's first message is its `Hello`; then control tells it which players to start, and
-  // which sessions' workspaces to forget (those gone, at once, and those it has that aren't, as it
-  // connects). A second host of the user's with the same name takes the first one's place.
-  // UNAUTHENTICATED without a user.
+  // Outbound worker stream. Authorization: Bearer <machine credential>, never a user
+  // token. Hello advertises capabilities. Start reserves a specific player; Forget
+  // applies only to managed storage. A reconnection replaces the previous stream
+  // for that identity without affecting the players' own leases.
   rpc Host(stream FromHost) returns (stream ToHost);
 }
 
@@ -209,6 +205,15 @@ message Hello {
   string version = 8;
   // The sessions whose workspaces it has.
   repeated string sessions = 9;
+  // No capability is implicit, in particular native execution.
+  bool native = 10;
+  bool container = 11;
+  bool directories = 12;
+  uint32 disk = 13; // GiB reserved for managed container workspaces
+  bool image_cached = 14;
+  bool once = 15;
+  bool temporary = 16;
+  bool checkpoints = 17;
 }
 
 // It started the player `player` for `session`, as control asked.
@@ -238,6 +243,11 @@ message Start {
   string player = 2;
   int64 epoch = 3;
   string token = 4;
+  string runtime = 5;
+  optional string directory = 6;
+  uint32 cpu = 7;
+  uint32 memory = 8;
+  uint32 disk = 9;
 }
 
 // Remove what the host has of `session`, which is gone (or never its user's).

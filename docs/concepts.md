@@ -93,8 +93,7 @@ See [Workspaces](guides/workspaces.md).
   the session's machine. Warm VMs can be booted ahead so starts skip the boot. The cluster can have
   its own NixOS configuration for these VMs. See [Machines and
   systems](operating/machines-and-systems.md).
-- **Your hosts**: a machine of yours running `dirigent host` runs your sessions placed on it, as
-  local processes, in directories you choose. See [Hosts](guides/hosts.md).
+- **Workers**: outbound machines run containers with Nix. Personal workers can explicitly allow native processes in managed or existing directories. See [Workers](guides/hosts.md).
 
 A session's placement takes effect at its next start; it carries its conversation and its files
 with it.

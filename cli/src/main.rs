@@ -26,7 +26,7 @@ use crate::api::Api;
 use crate::credentials::{Auth, Credentials};
 use crate::loopback::Loopback;
 
-/// The hidden first argument that makes this binary a player (`dirigent host` runs its players so).
+/// The hidden first argument that makes this binary a player (`dirigent worker` runs its players so).
 pub const PLAYER: &str = "__player";
 
 const HELP_STYLES: Styles = Styles::styled()
@@ -111,11 +111,9 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
-    /// This machine as a place where your sessions run: a daemon connected to dirigent as you,
-    /// running a player for each session you place on it (the web's session menu, or
-    /// `PUT /sessions/{id}/environment`), in a directory of its own under the host's roots. Its
-    /// config: `~/.config/dirigent/host.toml` (url, name, roots, slots, labels, environment).
-    Host {
+    /// Connect and manage outbound workers (~/.config/dirigent/worker.toml).
+    #[command(alias = "host")]
+    Worker {
         #[command(subcommand)]
         command: HostCommand,
     },
@@ -185,15 +183,29 @@ enum ImportProvider {
 
 #[derive(Subcommand)]
 enum HostCommand {
-    /// Run the host here, until it's stopped (what the service runs).
+    /// Authenticate this machine and start its service. Temporary and one-shot workers stay in the foreground.
+    Up(host::enroll::Up),
+    /// Run the configured worker in the foreground (service entry point).
     Run,
-    /// Install the host as your service and start it: a launchd agent on macOS (in your login
-    /// session, where Xcode's keychain and the Simulator are; a locked screen doesn't stop it),
-    /// a systemd user unit on Linux (lingering: from boot). As you, never with sudo.
-    Install,
-    /// Stop the service and remove it (players running go on until their sessions stop).
-    Uninstall,
-    /// What of the host runs here, and where: its service, whether control has it connected,
+    /// Stop the local service. Players already running keep their leases.
+    Down,
+    /// Create a private one-use enrollment file, valid for ten minutes.
+    Grant {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        shared: bool,
+    },
+    /// List visible workers and their identifiers.
+    List,
+    /// Finish existing sessions but take no more.
+    Drain { id: String },
+    /// Accept work again.
+    Resume { id: String },
+    /// Remove a worker and invalidate its leases.
+    Revoke { id: String },
+    /// Forget the local machine credential. Revoke it separately on control.
+    Logout,
+    /// What of the worker runs here: its service, whether control has it connected,
     /// the sessions running here and their directories, the last problems in its log.
     Status {
         #[arg(long)]
@@ -274,7 +286,7 @@ struct Model {
 
 #[tokio::main]
 async fn main() {
-    // a player `dirigent host` runs, in a process of its own: its arguments are the player's
+    // a player `dirigent worker` runs, in a process of its own: its arguments are the player's
     let mut args = std::env::args_os();
     if args.nth(1).is_some_and(|a| a == PLAYER) {
         let player =
@@ -497,10 +509,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             chlive,
             once,
         } => sync::sync(Api::signed_in(http)?, &session, dir, chlive, once).await?,
-        Command::Host { command } => {
-            use host::service;
+        Command::Worker { command } => {
+            use host::{enroll, service};
             match command {
-                HostCommand::Run => {
+                HostCommand::Run | HostCommand::Up(_) => {
                     tracing_subscriber::fmt()
                         .with_env_filter(
                             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -508,11 +520,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         )
                         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
                         .init();
-                    let config = host::Config::load(&host::config_path()?)?;
-                    host::run(Api::signed_in(http)?, config).await?
+                    let up = match command {
+                        HostCommand::Up(args) => Some(args),
+                        _ => None,
+                    };
+                    enroll::up(http, up).await?;
                 }
-                HostCommand::Install => service::install().await?,
-                HostCommand::Uninstall => service::uninstall().await?,
+                HostCommand::Grant { file, shared } => {
+                    enroll::grant(Api::signed_in(http)?, &file, shared).await?
+                }
+                HostCommand::List => enroll::list(Api::signed_in(http)?).await?,
+                HostCommand::Drain { id } => {
+                    enroll::policy(Api::signed_in(http)?, &id, Some(true)).await?
+                }
+                HostCommand::Resume { id } => {
+                    enroll::policy(Api::signed_in(http)?, &id, Some(false)).await?
+                }
+                HostCommand::Revoke { id } => {
+                    enroll::policy(Api::signed_in(http)?, &id, None).await?
+                }
+                HostCommand::Logout => credentials::remove(&enroll::path()?)?,
+                HostCommand::Down => service::uninstall().await?,
                 HostCommand::Status { json } => {
                     let status = host::status::status(http).await?;
                     match json {

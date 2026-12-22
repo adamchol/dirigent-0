@@ -1,7 +1,7 @@
-# `dirigent host` as your service: a launchd agent on macOS (in your login session, where Xcode's
+# `dirigent worker` as your service: a launchd agent on macOS (in your login session, where Xcode's
 # keychain and the Simulator are; a locked screen doesn't stop it, logging out does), a systemd user
-# unit on Linux (for it from boot: `loginctl enable-linger`). Sign in once with `dirigent login`;
-# its credentials are the host's.
+# unit on Linux (for it from boot: `loginctl enable-linger`). A login or a one-use
+# enrollment file bootstraps the worker's own identity.
 { self }:
 {
   config,
@@ -10,9 +10,9 @@
   ...
 }:
 let
-  cfg = config.services.dirigent-host;
+  cfg = config.services.dirigent-worker;
   host = import ./host.nix { inherit lib pkgs self; };
-  configFile = "${config.xdg.configHome}/dirigent/host.toml";
+  configFile = "${config.xdg.configHome}/dirigent/worker.toml";
   env = {
     PATH = host.path cfg [
       "${config.home.profileDirectory}/bin"
@@ -23,28 +23,28 @@ let
       "/usr/bin"
       "/bin"
     ];
-    DIRIGENT_HOST_CONFIG = configFile;
+    DIRIGENT_WORKER_CONFIG = configFile;
     DIRIGENT_CREDENTIALS = "${config.xdg.configHome}/dirigent/credentials.json";
   };
   exe = lib.getExe cfg.package;
 in
 {
-  options.services.dirigent-host = host.options;
+  options.services.dirigent-worker = host.options;
 
   config = lib.mkIf cfg.enable (
     lib.mkMerge [
       {
         home.packages = [ cfg.package ];
-        xdg.configFile."dirigent/host.toml".source = host.config cfg;
+        xdg.configFile."dirigent/worker.toml".source = host.config cfg;
       }
       (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-        systemd.user.services.dirigent-host = {
+        systemd.user.services.dirigent-worker = {
           Unit = {
-            Description = "dirigent host: runs players for your sessions";
+            Description = "dirigent worker: runs players for your sessions";
             X-Restart-Triggers = [ (host.config cfg) ];
           };
           Service = {
-            ExecStart = "${exe} host run";
+            ExecStart = "${exe} worker run";
             Environment = lib.mapAttrsToList (k: v: "${k}=${v}") env;
             Restart = "always";
             RestartSec = 5;
@@ -55,12 +55,12 @@ in
         };
       })
       (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
-        launchd.agents.dirigent-host = {
+        launchd.agents.dirigent-worker = {
           enable = true;
           config = {
             ProgramArguments = [
               exe
-              "host"
+              "worker"
               "run"
             ];
             EnvironmentVariables = env;
@@ -68,8 +68,8 @@ in
             KeepAlive = true;
             # players outlive the daemon: they hold their sessions' leases
             AbandonProcessGroup = true;
-            StandardOutPath = "${config.home.homeDirectory}/Library/Logs/dirigent-host.log";
-            StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/dirigent-host.log";
+            StandardOutPath = "${config.home.homeDirectory}/Library/Logs/dirigent-worker.log";
+            StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/dirigent-worker.log";
           };
         };
       })

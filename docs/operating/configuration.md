@@ -181,7 +181,7 @@ fit together.
 
 ## hosts
 
-Users' own machines running `dirigent host` ([Hosts](../guides/hosts.md)).
+Outbound [workers](../guides/hosts.md) use the existing gRPC route. To allow shared enrollment set `control.env.DIRIGENT_WORKER_ADMINS` to a comma-separated list of trusted subjects. Personal workers need no admin setting.
 
 | Value | Default | |
 |---|---|---|
