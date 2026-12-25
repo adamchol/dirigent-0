@@ -181,7 +181,7 @@ fit together.
 
 ## hosts
 
-Outbound [workers](../guides/hosts.md) use the existing gRPC route. To allow shared enrollment set `control.env.DIRIGENT_WORKER_ADMINS` to a comma-separated list of trusted subjects. Personal workers need no admin setting.
+Outbound [workers](../guides/hosts.md) use `/connect` through the web service. Leave `hosts.expose` off unless supporting legacy public gRPC clients. A private `control_grpc` override does not need it either. To allow shared enrollment set `control.env.DIRIGENT_WORKER_ADMINS` to a comma-separated list of trusted subjects. Personal workers need no admin setting.
 
 | Value | Default | |
 |---|---|---|

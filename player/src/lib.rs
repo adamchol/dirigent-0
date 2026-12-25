@@ -43,10 +43,11 @@ use crate::session::chlive::ChliveSession;
 use crate::session::control::Lease;
 use crate::session::Session;
 use crate::tools::Registry;
-use dirigent_protocol::control::{Part, Provider as ModelProvider, SessionSpec};
+use dirigent_protocol::control::{pb::Startup, Part, Provider as ModelProvider, SessionSpec};
 use dirigent_protocol::Event;
 
 pub use crate::session::control::channel as control_channel;
+pub use crate::session::socket as control_socket;
 
 /// This player's version, `<the chart's appVersion>+<commit>`: the CLI's build's (nix), else
 /// `DIRIGENT_VERSION`'s (a players' VM's, from the player's disk: nix/images.nix); `dev` from
@@ -208,7 +209,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "dirigent_player=info,genai=warn".into()),
+                .unwrap_or_else(|_| "dirigent_player=info,genai=warn,chlive_client=warn".into()),
         )
         // colored only on a terminal: control writes it to a file
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
@@ -329,7 +330,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     // Stopped meanwhile, the lease control may be granting is still taken (for a while), to be
     // handed over at once: left, the session would wait out its grace period.
-    let acquire = Lease::acquire(&cli.control_url, &id, &player, epoch, lease_token);
+    let acquire = async {
+        let acquire = Lease::acquire(&cli.control_url, &id, &player, epoch, lease_token);
+        if cli.environment_name.is_some() {
+            tokio::time::timeout(Duration::from_secs(30), acquire)
+                .await
+                .context(
+                    "worker lease acquisition timed out after 30s; check the control connection",
+                )?
+        } else {
+            acquire.await
+        }
+    };
     tokio::pin!(acquire);
     let (lease, stopped) = tokio::select! {
         lease = &mut acquire => (lease?, false),
@@ -351,12 +363,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let mut session = ChliveSession::new(&id, lease.epoch, &cli.chlive_url, lease.tokens())
         .in_environment(cli.environment_name.clone())
         .with_settings(lease.settings().borrow().clone());
-    let hook = match &cli.session_hook {
-        Some(dir) => {
-            Some(hook::Hook::start(dir, &id, &lease.spec, Secrets::new(lease.tokens())).await)
-        }
-        None => None,
-    };
+    let mut hook = None;
     // on the shared Nix store, what this VM adds to it is told to control, now and then and at the end
     let tokens = lease.tokens();
     let reporter =
@@ -375,89 +382,112 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let mut scratch_dir = None;
     let writer_closed = session.writer_closed();
     let run = async {
-        // the spec's, which the lease came with, then as control switches them
-        let models = Models {
-            settings: lease.settings(),
-            make: model_maker(cli, &lease, id.to_string()),
-        };
-        let (log, mirror) = if cli.external_directory {
-            (session.load().await?, None)
-        } else {
-            workspace::open(
-                &mut session,
-                workdir,
-                spec.source.as_ref(),
-                checkpoints,
-                &state.join("sync"),
-                Secrets::new(lease.tokens()),
-            )
-            .await?
-        };
-        let mirror: Option<&'static Mutex<Mirror>> =
-            mirror.map(|m| &*Box::leak(Box::new(Mutex::new(m))));
-        let dir = tempfile::Builder::new()
-            .prefix("scratch-")
-            .tempdir_in(state.canonicalize()?)?;
-        let scratch: &'static Path = Box::leak(dir.path().to_path_buf().into_boxed_path());
-        scratch_dir = Some(dir);
-        let memory = if matches!(spec.part, Part::Coder) {
-            let events = session.memory().await?;
-            match memory::Memory::open(&state, events).await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    warn!("session memory unavailable: {e:#}");
-                    None
+        let setup = async {
+            lease.progress(Startup::Events);
+            let log = session.load().await?;
+            lease.progress(Startup::Workspace);
+            if let Some(dir) = &cli.session_hook {
+                hook = Some(
+                    hook::Hook::start(dir, &id, &lease.spec, Secrets::new(lease.tokens())).await,
+                );
+            }
+            // the spec's, which the lease came with, then as control switches them
+            let models = Models {
+                settings: lease.settings(),
+                make: model_maker(cli, &lease, id.to_string()),
+            };
+            let (log, mirror) = if cli.external_directory {
+                (log, None)
+            } else {
+                workspace::open_loaded(
+                    &mut session,
+                    log,
+                    workdir,
+                    spec.source.as_ref(),
+                    checkpoints,
+                    &state.join("sync"),
+                    Secrets::new(lease.tokens()),
+                )
+                .await?
+            };
+            let mirror: Option<&'static Mutex<Mirror>> =
+                mirror.map(|m| &*Box::leak(Box::new(Mutex::new(m))));
+            let dir = tempfile::Builder::new()
+                .prefix("scratch-")
+                .tempdir_in(state.canonicalize()?)?;
+            let scratch: &'static Path = Box::leak(dir.path().to_path_buf().into_boxed_path());
+            scratch_dir = Some(dir);
+            let memory = if matches!(spec.part, Part::Coder) {
+                let events = session.memory().await?;
+                match memory::Memory::open(&state, events).await {
+                    Ok(m) => Some(Arc::new(m)),
+                    Err(e) => {
+                        warn!("session memory unavailable: {e:#}");
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
-        let (system, tools): (&'static str, Registry) = match spec.part {
-            // after the workspace is made: its AGENTS.md is part of the prompt
-            Part::Coder => (
-                Box::leak(
-                    format!(
-                        "{}\nScratch ($DIRIGENT_SCRATCH): {}\n{}",
-                        build_system_prompt(workdir, environment),
-                        scratch.display(),
-                        memory
-                            .as_ref()
-                            .map(|m| format!(
-                                "Session memory ($DIRIGENT_MEMORY): {}\n",
-                                m.path.display()
-                            ))
-                            .unwrap_or_default()
-                    )
-                    .into_boxed_str(),
+            } else {
+                None
+            };
+            let (system, tools): (&'static str, Registry) = match spec.part {
+                // after the workspace is made: its AGENTS.md is part of the prompt
+                Part::Coder => (
+                    Box::leak(
+                        format!(
+                            "{}\nScratch ($DIRIGENT_SCRATCH): {}\n{}",
+                            build_system_prompt(workdir, environment),
+                            scratch.display(),
+                            memory
+                                .as_ref()
+                                .map(|m| format!(
+                                    "Session memory ($DIRIGENT_MEMORY): {}\n",
+                                    m.path.display()
+                                ))
+                                .unwrap_or_default()
+                        )
+                        .into_boxed_str(),
+                    ),
+                    Registry::coder(&cli.control_http, lease.tokens())?,
                 ),
-                Registry::coder(&cli.control_http, lease.tokens())?,
-            ),
-            Part::Dirigent => {
-                let director = Arc::new(Director::new(
-                    &id,
-                    lease.tokens(),
-                    &cli.chlive_url,
+                Part::Dirigent => {
+                    let director = Arc::new(Director::new(
+                        &id,
+                        lease.tokens(),
+                        &cli.chlive_url,
+                        &cli.control_http,
+                    )?);
+                    tokio::spawn(dirigent::follow(director.clone(), cli.chlive_url.clone()));
+                    (DIRIGENT_PROMPT, Registry::new(director.tools()))
+                }
+            };
+            let agent = Agent {
+                system,
+                models,
+                tools: Arc::new(tools.with_attachments(
                     &cli.control_http,
-                )?);
-                tokio::spawn(dirigent::follow(director.clone(), cli.chlive_url.clone()));
-                (DIRIGENT_PROMPT, Registry::new(director.tools()))
+                    lease.tokens(),
+                    matches!(spec.part, Part::Coder),
+                )?),
+                workdir,
+                checkpoints,
+                mirror,
+                scratch: Some(scratch),
+                memory,
+                secrets: Secrets::new(lease.tokens()),
+            };
+            anyhow::Ok((agent, log))
+        };
+        // A stop while the event service is down cannot depend on a journal ack.
+        // Once ready, the agent owns graceful turn completion and checkpointing.
+        let mut cancel = stop.when.clone();
+        let (agent, log) = tokio::select! {
+            biased;
+            _ = cancel.wait_for(Option::is_some) => return Ok(()),
+            result = tokio::time::timeout(Duration::from_secs(600), setup) => {
+                result.context("workspace startup timed out after 10 minutes")??
             }
         };
-        let agent = Agent {
-            system,
-            models,
-            tools: Arc::new(tools.with_attachments(
-                &cli.control_http,
-                lease.tokens(),
-                matches!(spec.part, Part::Coder),
-            )?),
-            workdir,
-            checkpoints,
-            mirror,
-            scratch: Some(scratch),
-            memory,
-            secrets: Secrets::new(lease.tokens()),
-        };
+        lease.progress(Startup::Ready);
         info!(
             session = id,
             player,
@@ -494,8 +524,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let Some(result) = result else {
         anyhow::bail!("the session's lease is lost to another player");
     };
-    // failed: the session is given back, saying why
-    if let (Err(e), false) = (&result, failed_write) {
+    // Do not wait on the same failed dependency to report that startup failed.
+    let phase = lease.phase();
+    if result.is_err() && phase != Startup::Ready {
+        lease.progress(if phase == Startup::Events {
+            Startup::EventsFailed
+        } else {
+            Startup::WorkspaceFailed
+        });
+    }
+    if let (Err(e), false) = (&result, failed_write || phase == Startup::Events) {
         let failed = Event::PlayerFailed {
             epoch: lease.epoch,
             error: format!("{e:#}"),

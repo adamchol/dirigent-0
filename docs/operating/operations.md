@@ -154,8 +154,15 @@ systems](machines-and-systems.md#the-clusters-own-system): the Events say why, a
 runs until the configuration changes.
 
 **A worker doesn't appear.** See [Workers](../guides/hosts.md#configuration): the worker must reach
-control's players' service (`hosts.expose`, or a private `players` address), have a valid machine
+the web's `/connect` WebSocket (or an explicit `control_grpc` address), have a valid machine
 credential and advertise an enabled runtime. Check the enrolling account or shared scope.
+
+**A worker is online but a session cannot start.** Run `dirigent worker status --verbose` and check
+`<root>/<session-id>/player.log`. Lease acquisition uses `/connect` (or direct gRPC); opening the
+session log uses a separate `/live` WebSocket from the player, even when the browser works. Check
+that path from the worker or container, including TLS trust and proxy upgrade rules. The player
+bounds event attachment and initial history at 30 seconds; Stop can interrupt it. After fixing the
+route, retry the same session rather than resending the message.
 
 ## Uninstalling
 

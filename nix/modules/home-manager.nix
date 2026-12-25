@@ -29,6 +29,7 @@ let
   exe = lib.getExe cfg.package;
 in
 {
+  imports = [ host.renamed ];
   options.services.dirigent-worker = host.options;
 
   config = lib.mkIf cfg.enable (

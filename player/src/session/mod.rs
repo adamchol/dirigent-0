@@ -4,6 +4,7 @@
 
 pub mod chlive;
 pub mod control;
+pub mod socket;
 
 use async_trait::async_trait;
 

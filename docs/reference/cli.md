@@ -21,7 +21,7 @@ workspaces, imports other agents' sessions, and runs your machines as hosts.
 |---|---|
 | `dirigent login <url>` | Sign in to the dirigent at `<url>` (the web's address). With Google sign-in, opens your browser (`--no-browser` prints the URL instead) and waits up to 5 minutes. |
 | `dirigent login <url> --as <subject>` | On a development install (declared auth): who you are, default `user:dev`. |
-| `dirigent login <url> --control` | `<url>` is control's own API, not the web's (`/api` isn't added). Then `sync`, `import` and `host` need chlive's and the players' addresses given explicitly. |
+| `dirigent login <url> --control` | `<url>` is control's own API, not the web's (`/api` isn't added). Then `sync`, `import` and `worker` need chlive's address explicitly. Workers use `/connect` on control unless `control_grpc` is set. |
 | `dirigent whoami` | Who you are, where, the dirigent's version and this CLI's, your ChatGPT link and Anthropic key. |
 | `dirigent version` | This CLI's version and what the dirigent runs: control (version, start, runner), the players' VM image and system, Postgres, ClickHouse, the install's pods in Kubernetes, and your connected hosts. `--json` for bug reports. (`dirigent --version`: the CLI's alone.) |
 | `dirigent logout` | Sign out: revokes the Google refresh token and deletes the credentials. |
@@ -68,8 +68,8 @@ See [Workspaces](../guides/workspaces.md#following-a-workspace-dirigent-sync).
 | `dirigent worker up [--url URL] [--enrollment-file FILE]` | Enroll and install a user service. `--foreground` runs here, `--temporary` keeps no credential, `--once` accepts one session. |
 | `dirigent worker up --native [--no-container] [--allow PATH … \| --allow-all]` | Explicitly allow personal native execution and optionally existing directories. |
 | `dirigent worker down` | Stop and remove the CLI-installed service. |
-| `dirigent worker status [--json]` | Local service, native processes, directories and recent problems. |
-| `dirigent worker list` | Visible worker IDs and availability. |
+| `dirigent worker status [--verbose] [--json]` | Connection, transport, capacity and local service. `--verbose` includes paths and recent log entries. |
+| `dirigent worker list [--json]` | Visible worker IDs and availability. Pipe output stays plain; use JSON for all capabilities. |
 | `dirigent worker grant FILE [--shared]` | Issue a one-use enrollment file. |
 | `dirigent worker drain\|resume\|revoke ID` | Manage a registered worker. |
 | `dirigent worker logout` | Remove the local worker credential, not the registration. |

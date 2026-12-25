@@ -146,10 +146,20 @@ export function Session(props: {
   const git = props.info?.spec.source?.git;
   const holder = props.info?.player ? props.info.epoch : null;
   const before = useMemo(() => attachedBefore(attaches.rows, holder, top), [attaches.rows, holder, top]);
-  const waiting = useMemo(
+  const inferred = useMemo(
     () => (attaches.status === "loading" ? null : startup(rows, holder, git ? api.repo(git.url) : undefined, before)),
     [attaches.status, rows, holder, git, before],
   );
+  const stage = props.info?.startup;
+  const { label, failure } = api.startupStatus(stage);
+  const waiting = failure ? null : label ? { phase: stage, label, since: undefined }
+    : stage === "ready" && inferred?.phase !== "turn" ? null : inferred;
+  async function retryStartup() {
+    try {
+      await api.start(props.who, props.id);
+      props.changed();
+    } catch (e) { toast.error("Not started", { description: (e as Error).message }); }
+  }
   // since when: when the log says, or, earlier, when it was seen here (the log doesn't say for
   // the machine, and a log's time can be off)
   const seen = useRef<{ key: string; at: number } | null>(null);
@@ -276,7 +286,7 @@ export function Session(props: {
         <MessageScroller className="flex-1">
           <MessageScrollerViewport>
             <MessageScrollerContent className="mx-auto w-full max-w-[1020px] md:pl-32 gap-5 px-6 py-6">
-              {log.status === "loading" ? (
+              {log.status === "loading" && !label && !failure ? (
                 <Loading />
               ) : log.status === "error" ? (
                 <Alert variant="destructive" className="border-0 bg-panel">
@@ -284,7 +294,7 @@ export function Session(props: {
                   <AlertTitle>No log</AlertTitle>
                   <AlertDescription>{log.error?.message}</AlertDescription>
                 </Alert>
-              ) : items.length === 0 ? (
+              ) : items.length === 0 && !label && !failure ? (
                 <Empty className="my-auto">
                   <EmptyHeader>
                     <EmptyMedia variant="icon" className="bg-panel">
@@ -316,7 +326,14 @@ export function Session(props: {
                   />
                 </>
               )}
-              {log.status !== "loading" && log.status !== "error" && waiting && <Progress label={waiting.label} since={since} />}
+              {waiting && (label || (log.status !== "loading" && log.status !== "error")) && <Progress label={waiting.label} since={since} />}
+              {failure && <Alert variant="destructive" className="border-0 bg-panel">
+                <AlertTitle>Session couldn't start</AlertTitle>
+                <AlertDescription>{failure} Queued messages are kept.</AlertDescription>
+                {owner && !props.info?.player && <AlertAction>
+                  <Button size="sm" variant="secondary" onClick={retryStartup}>Retry</Button>
+                </AlertAction>}
+              </Alert>}
             </MessageScrollerContent>
           </MessageScrollerViewport>
           <MessageScrollerButton aria-label="Scroll to end" />

@@ -180,6 +180,8 @@ jobs:
         run: nix develop -c dnvr native-cutover
       - name: Test
         run: nix develop -c timeout 3600 dnvr e2e
+      - name: Worker startup faults (WebSocket and gRPC)
+        run: nix develop -c timeout 240 dnvr worker-faults
       - name: Stack logs
         if: always()
         run: |

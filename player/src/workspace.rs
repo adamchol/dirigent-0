@@ -26,6 +26,7 @@ const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 /// import's is, or again, found gone with no checkpoint to restore), or kept here while the
 /// session went on elsewhere, becomes the log's last commit, and what's changed since is
 /// committed. Without git, the workspace isn't mirrored.
+#[cfg(test)]
 pub async fn open(
     session: &mut dyn Session,
     workdir: &'static Path,
@@ -34,7 +35,19 @@ pub async fn open(
     mirror: &Path,
     secrets: Secrets,
 ) -> anyhow::Result<(Vec<(String, Event)>, Option<Mirror>)> {
-    let mut log = session.load().await?;
+    let log = session.load().await?;
+    open_loaded(session, log, workdir, source, checkpoints, mirror, secrets).await
+}
+
+pub async fn open_loaded(
+    session: &mut dyn Session,
+    mut log: Vec<(String, Event)>,
+    workdir: &'static Path,
+    source: Option<&Source>,
+    checkpoints: Option<&Checkpoints>,
+    mirror: &Path,
+    secrets: Secrets,
+) -> anyhow::Result<(Vec<(String, Event)>, Option<Mirror>)> {
     let empty = is_empty(workdir).map_err(|e| anyhow::anyhow!(e))?;
     let ready = log
         .iter()

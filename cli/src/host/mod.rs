@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use dirigent_player::control_socket::{self, Inbound};
 use dirigent_protocol::control::pb;
 use dirigent_protocol::control::pb::players_client::PlayersClient;
 use serde::Deserialize;
@@ -29,14 +30,15 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     /// dirigent's address, the web's (`https://dirigent.example.com`): its API is at `/api`,
-    /// chlive at `/live`, and control's players' service at the address itself. By default, the
+    /// chlive at `/live`, and control at `/connect`. By default, the
     /// signed-in API's.
     pub url: Option<String>,
-    /// Control's API, chlive and the players' service, where they aren't at `url` (control's
-    /// own API, signed in with `login --control`; the players' service on a tailnet).
+    /// Optional API and event endpoint overrides. Independent of worker transport.
     pub api: Option<String>,
     pub chlive: Option<String>,
-    pub players: Option<String>,
+    /// Only set for a direct gRPC route. Never silently change transport.
+    #[serde(alias = "players")]
+    pub control_grpc: Option<String>,
     /// The host's name, how sessions are placed on it: by default, this machine's.
     pub name: Option<String>,
     /// Where sessions' directories go; by default `~/dirigent`.
@@ -73,7 +75,31 @@ pub struct Config {
 pub struct Endpoints {
     pub api: String,
     pub chlive: String,
-    pub players: String,
+    pub control: String,
+}
+
+fn check_origin(url: &str, key: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid {key} address"))?;
+    anyhow::ensure!(
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && parsed.path() == "/"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "{key} must be an http(s) origin without credentials or a path"
+    );
+    Ok(())
+}
+
+impl Endpoints {
+    fn transport(&self) -> &'static str {
+        if control_socket::is_web(&self.control) {
+            "WebSocket"
+        } else {
+            "direct gRPC"
+        }
+    }
 }
 
 impl Config {
@@ -92,11 +118,20 @@ impl Config {
     pub fn endpoints(&self, signed_in: &str) -> anyhow::Result<Endpoints> {
         let origin = match &self.url {
             Some(url) => Some(url.trim_end_matches('/').to_string()),
-            None => signed_in.strip_suffix("/api").map(str::to_string),
+            None => self
+                .api
+                .as_deref()
+                .unwrap_or(signed_in)
+                .trim_end_matches('/')
+                .strip_suffix("/api")
+                .map(str::to_string),
         };
+        if let Some(base) = &origin {
+            check_origin(base, "url")?;
+        }
         let from = |what: &str, given: &Option<String>, derived: Option<String>| {
             given.clone().or(derived).with_context(|| {
-                format!("the host's {what} isn't known: give `url` (or `{what}`) in its config")
+                format!("Missing {what} endpoint. Set url or {what} in worker.toml.")
             })
         };
         let api = from(
@@ -105,16 +140,29 @@ impl Config {
             origin.as_ref().map(|o| format!("{o}/api")),
         )
         .or_else(|_| Ok::<_, anyhow::Error>(signed_in.to_string()))?;
-        let live = origin.as_deref().map(|o| {
-            let ws = o
-                .replacen("https://", "wss://", 1)
-                .replacen("http://", "ws://", 1);
-            format!("{ws}/live")
-        });
+        let socket = |path: &str| {
+            origin
+                .as_ref()
+                .map(|o| format!("{}/{path}", o.replacen("http", "ws", 1)))
+        };
+        let control = match &self.control_grpc {
+            Some(url) => {
+                check_origin(url, "control_grpc")?;
+                url.clone()
+            }
+            None => {
+                let base = origin.as_deref().unwrap_or(&api);
+                check_origin(base, "url")?;
+                format!(
+                    "{}/connect",
+                    base.trim_end_matches('/').replacen("http", "ws", 1)
+                )
+            }
+        };
         Ok(Endpoints {
             api,
-            chlive: from("chlive", &self.chlive, live)?,
-            players: from("players", &self.players, origin)?,
+            chlive: from("chlive", &self.chlive, socket("live"))?,
+            control,
         })
     }
 
@@ -253,19 +301,44 @@ impl Machine {
     }
 }
 
+struct Active {
+    dir: PathBuf,
+    player: String,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 /// The host's players: running, by session.
 #[derive(Default)]
-struct Players(
-    Mutex<HashMap<String, PathBuf>>,
-    std::sync::atomic::AtomicBool,
-);
+struct Players {
+    active: Mutex<HashMap<String, Active>>,
+    accepted: std::sync::atomic::AtomicBool,
+    exited: tokio::sync::Notify,
+}
 
 impl Players {
     fn accepted(&self) -> bool {
-        self.1.load(std::sync::atomic::Ordering::Relaxed)
+        self.accepted.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn running(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.active.lock().unwrap().len()
+    }
+
+    // Control sees the lease release before the OS reaps the process. A retry
+    // must not overlap it, but should not fail just because it is exiting.
+    async fn available(&self, session: &str, slots: u32) -> bool {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                {
+                    let active = self.active.lock().unwrap();
+                    if active.len() < slots as usize && !active.contains_key(session) {
+                        return;
+                    }
+                }
+                self.exited.notified().await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }
 
@@ -277,16 +350,23 @@ pub async fn run(token: String, mut config: Config, endpoints: Endpoints) -> any
         std::fs::create_dir_all(root).with_context(|| format!("making {}", root.display()))?;
     }
     let machine = Machine::here(&config).await;
+    let capacity = match config.slots() {
+        1 => "1 slot".into(),
+        n => format!("{n} slots"),
+    };
     info!(
-        name = machine.name,
-        system = machine.system,
-        players = endpoints.players,
-        "worker starting"
+        "{} · {} · {capacity}",
+        machine.system,
+        crate::output::runtimes(config.native, !config.no_container)
     );
     let players: Arc<Players> = Default::default();
     let mut backoff = Duration::from_millis(500);
     loop {
+        let since = tokio::time::Instant::now();
         let connected = connect(&token, &config, &endpoints, &roots, &machine, &players).await;
+        if since.elapsed() >= MAX_BACKOFF {
+            backoff = Duration::from_millis(500);
+        }
         if config.once && players.accepted() {
             while players.running() > 0 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -294,15 +374,12 @@ pub async fn run(token: String, mut config: Config, endpoints: Endpoints) -> any
             return Ok(());
         }
         if let Err(e) = &connected {
-            if e.downcast_ref::<tonic::Status>().is_some_and(|s| {
-                matches!(
-                    s.code(),
-                    tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
-                )
-            }) {
-                anyhow::bail!(
-                    "worker authorization failed: {e}; run dirigent worker logout and enroll again"
-                );
+            if let Some(status) = e.downcast_ref::<tonic::Status>() {
+                match status.code() {
+                    tonic::Code::Unauthenticated => anyhow::bail!("Worker credential rejected. Run dirigent worker logout, then dirigent worker up."),
+                    tonic::Code::PermissionDenied => anyhow::bail!("Worker denied. Check the registered name and runtime permissions. Shared workers cannot run native sessions."),
+                    _ => {}
+                }
             }
         }
         match connected {
@@ -310,10 +387,35 @@ pub async fn run(token: String, mut config: Config, endpoints: Endpoints) -> any
                 warn!("control ended the call: connecting again");
                 backoff = Duration::from_millis(500);
             }
-            Err(e) => warn!("connecting to control at {}: {e:#}", endpoints.players),
+            Err(e) => {
+                let reason = match e.downcast_ref::<tonic::Status>() {
+                    Some(s) => diagnose(s.message()),
+                    None => diagnose(&format!("{e:#}")),
+                };
+                warn!(
+                    "{} · {} · {} · retry in {backoff:?}",
+                    endpoints.transport(),
+                    endpoints.control,
+                    reason
+                );
+            }
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn diagnose(error: &str) -> String {
+    if error.contains("invalid compression flag: 60") {
+        "Expected gRPC but received HTML. Remove control_grpc to use WebSocket or check the gRPC route.".into()
+    } else if error.contains("HTTP/2 was not negotiated") {
+        "The gRPC endpoint did not negotiate HTTP/2. Remove control_grpc to use WebSocket.".into()
+    } else if error.contains("control WebSocket disconnected") {
+        "WebSocket disconnected. Check /connect if this repeats.".into()
+    } else if error.contains("Connection refused") {
+        "Connection refused. Check the address and whether control is running.".into()
+    } else {
+        error.to_string()
     }
 }
 
@@ -326,7 +428,6 @@ async fn connect(
     machine: &Machine,
     players: &Arc<Players>,
 ) -> anyhow::Result<()> {
-    let channel = dirigent_player::control_channel(&endpoints.players).await?;
     let hello = pb::Hello {
         name: machine.name.clone(),
         os: machine.os.into(),
@@ -352,16 +453,27 @@ async fn connect(
     })
     .await
     .expect("the receiver is here");
-    let mut call = tonic::Request::new(ReceiverStream::new(rx));
-    let mut credential = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))?;
-    credential.set_sensitive(true);
-    call.metadata_mut().insert("authorization", credential);
-    let mut inbound = PlayersClient::new(channel).host(call).await?.into_inner();
-    info!("connected");
+    let mut inbound = if control_socket::is_web(&endpoints.control) {
+        control_socket::open(&endpoints.control, Some(token.to_owned()), rx).await?
+    } else {
+        let channel = dirigent_player::control_channel(&endpoints.control).await?;
+        let mut call = tonic::Request::new(ReceiverStream::new(rx));
+        let mut credential = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))?;
+        credential.set_sensitive(true);
+        call.metadata_mut().insert("authorization", credential);
+        Inbound::Grpc(Box::new(
+            PlayersClient::new(channel).host(call).await?.into_inner(),
+        ))
+    };
+    info!(
+        "Connected via {} · {}",
+        endpoints.transport(),
+        endpoints.control
+    );
     while let Some(msg) = inbound.message().await? {
         match msg.msg {
             Some(pb::to_host::Msg::Start(start)) => {
-                let answer = match players.running() < config.slots() as usize {
+                let answer = match players.available(&start.session, config.slots()).await {
                     true => spawn(&start, config, endpoints, roots, machine, players)
                         .map_err(|e| format!("{e:#}")),
                     false => Err(format!("the host is full ({} players)", config.slots())),
@@ -385,9 +497,19 @@ async fn connect(
                 if done {
                     // Finish the outbound half so the final Started reaches control
                     // before we drop the RPC; do not accept another Start.
+                    inbound.finish();
                     drop(tx);
                     let _ = tokio::time::timeout(Duration::from_secs(3), inbound.message()).await;
                     return Ok(());
+                }
+            }
+            Some(pb::to_host::Msg::CancelStart(cancel)) => {
+                if let Some(p) = players.active.lock().unwrap().get_mut(&cancel.session) {
+                    if p.player == cancel.player {
+                        if let Some(stop) = p.cancel.take() {
+                            let _ = stop.send(());
+                        }
+                    }
                 }
             }
             Some(pb::to_host::Msg::Forget(forget)) => {
@@ -475,12 +597,12 @@ fn spawn(
     );
     let (dir, workdir) = runtime::workspace(start, config, roots)?;
     {
-        let active = players.0.lock().unwrap();
+        let active = players.active.lock().unwrap();
         anyhow::ensure!(
             !active.contains_key(&start.session)
                 && !active
                     .values()
-                    .any(|d| d.starts_with(&workdir) || workdir.starts_with(d)),
+                    .any(|p| p.dir.starts_with(&workdir) || workdir.starts_with(&p.dir)),
             "workspace already in use"
         );
     }
@@ -501,7 +623,7 @@ fn spawn(
     cmd.args(["--session", &start.session])
         .args(["--player-id", &start.player])
         .args(["--epoch", &start.epoch.to_string()])
-        .args(["--control-url", &endpoints.players])
+        .args(["--control-url", &endpoints.control])
         .args(["--control-http", &endpoints.api])
         .args(["--chlive-url", &endpoints.chlive])
         .args([
@@ -525,21 +647,48 @@ fn spawn(
         "player started"
     );
     let session = start.session.clone();
+    let (cancel, canceled) = tokio::sync::oneshot::channel();
+    players.active.lock().unwrap().insert(
+        session.clone(),
+        Active {
+            dir: workdir.clone(),
+            player: start.player.clone(),
+            cancel: Some(cancel),
+        },
+    );
     players
-        .0
-        .lock()
-        .unwrap()
-        .insert(session.clone(), workdir.clone());
-    players.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        .accepted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let disk = start.disk;
+    let player = start.player.clone();
     let engine = config.engine.clone();
     let players = players.clone();
     tokio::spawn(async move {
-        let status = runtime::wait(&mut child, &session, engine, &workdir, disk).await;
-        players.0.lock().unwrap().remove(&session);
+        let mut stopped = false;
+        let status = tokio::select! {
+            result = runtime::wait(&mut child, &player, engine.clone(), &workdir, disk) => result,
+            Ok(()) = canceled => {
+                // Control already fenced this exact unclaimed player. A later
+                // attempt must not inherit a blocked child or its slot.
+                stopped = true;
+                let _ = child.start_kill();
+                if let Some(engine) = engine.filter(|_| disk > 0) {
+                    let mut stop = tokio::process::Command::new(engine);
+                    stop.kill_on_drop(true).args(["kill", &format!("dirigent-{player}")])
+                        .stdout(Stdio::null()).stderr(Stdio::null());
+                    let _ = tokio::time::timeout(Duration::from_secs(2), stop.status()).await;
+                }
+                child.wait().await
+            }
+        };
+        players.active.lock().unwrap().remove(&session);
+        players.exited.notify_one();
         match status {
+            Ok(_) if stopped => info!(session, "startup canceled"),
             Ok(s) if s.success() => info!(session, "player exited"),
-            Ok(s) => warn!(session, status = %s, "player failed"),
+            Ok(s) => {
+                warn!(session, status = %s, log = %dir.join("player.log").display(), "player failed")
+            }
             Err(e) => warn!(session, "waiting for the player: {e}"),
         }
     });
@@ -548,7 +697,7 @@ fn spawn(
 
 /// Remove what the host has of `session`, unless its player runs here still.
 fn forget_session(session: &str, roots: &[PathBuf], players: &Players, scope: &str) {
-    if !is_uuid(session) || players.0.lock().unwrap().contains_key(session) {
+    if !is_uuid(session) || players.active.lock().unwrap().contains_key(session) {
         return;
     }
     for root in roots {
@@ -602,14 +751,14 @@ mod tests {
             Endpoints {
                 api: "https://d.example.com/api".into(),
                 chlive: "wss://d.example.com/live".into(),
-                players: "https://d.example.com".into(),
+                control: "wss://d.example.com/connect".into(),
             }
         );
         let signed_in = Config::default()
             .endpoints("http://localhost:3000/api")
             .unwrap();
         assert_eq!(signed_in.chlive, "ws://localhost:3000/live");
-        assert_eq!(signed_in.players, "http://localhost:3000");
+        assert_eq!(signed_in.control, "ws://localhost:3000/connect");
         // control's own API: the rest must be given
         assert!(Config::default()
             .endpoints("http://127.0.0.1:8090")
@@ -623,7 +772,28 @@ mod tests {
         .unwrap();
         let direct = c.endpoints("http://127.0.0.1:8090").unwrap();
         assert_eq!(direct.api, "http://127.0.0.1:8090");
-        assert_eq!(direct.players, "http://127.0.0.1:8091");
+        assert_eq!(direct.control, "http://127.0.0.1:8091");
+        let c: Config = toml::from_str("control_grpc = 'http://control:8091'").unwrap();
+        let direct = c.endpoints("https://web/api").unwrap();
+        assert_eq!(direct.control, "http://control:8091");
+        assert_eq!(direct.chlive, "wss://web/live");
+        let c: Config = toml::from_str("chlive = 'wss://events/live'").unwrap();
+        assert_eq!(
+            c.endpoints("http://control:8090").unwrap().control,
+            "ws://control:8090/connect"
+        );
+        for bad in [
+            "https://name:secret@web",
+            "https://web?token=redacted",
+            "ftp://web",
+        ] {
+            assert!(Config {
+                url: Some(bad.into()),
+                ..Default::default()
+            }
+            .endpoints("")
+            .is_err());
+        }
     }
 
     #[test]

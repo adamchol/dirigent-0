@@ -418,39 +418,57 @@ pub async fn import(mut api: Api, ask: Import) -> anyhow::Result<()> {
         .iter()
         .map(|(_, e)| serde_json::to_string(e).map_or(0, |s| s.len()))
         .sum();
-    println!("{}: {}", ask.agent.name(), path.display());
-    println!(
-        "  {} events, {turns} turns, {:.1} MB, {} to {}",
-        conv.events.len(),
-        bytes as f64 / 1e6,
-        conv.first,
-        conv.last
-    );
-    if let Some((title, _)) = &conv.title {
-        println!("  title: {title}");
+    use crate::output::{field, title};
+    let mut report = format!("{}\n", title(&format!("{} import", ask.agent.name())));
+    field(&mut report, "Source", &path.display().to_string());
+    if let Some((name, _)) = &conv.title {
+        field(&mut report, "Title", name);
     }
-    println!("  model: {}, provider: {:?}", spec.model, spec.provider);
-    match (&project, &spec.source) {
-        (Some(p), Some(Source::Git { url, reference })) => println!(
-            "  workspace: {url}{}, with the files of {}",
-            reference
+    field(
+        &mut report,
+        "History",
+        &format!(
+            "{turns} turns · {} events · {:.1} MB",
+            conv.events.len(),
+            bytes as f64 / 1e6
+        ),
+    );
+    field(
+        &mut report,
+        "Dates",
+        &format!("{} to {}", conv.first, conv.last),
+    );
+    field(
+        &mut report,
+        "Model",
+        &format!("{} · {:?}", spec.model, spec.provider),
+    );
+    if let Some(p) = &project {
+        field(&mut report, "Workspace", &p.dir.display().to_string());
+        if let Some(Source::Git { url, reference }) = &spec.source {
+            let branch = reference
                 .as_ref()
-                .map_or(String::new(), |r| format!(" ({r})")),
-            p.dir.display()
-        ),
-        (Some(p), None) => println!(
-            "  workspace: the files of {} (no git remote)",
-            p.dir.display()
-        ),
-        (None, _) => println!(
-            "  workspace: empty ({} isn't a git repository here; --dir gives the project)",
-            dir.display()
-        ),
+                .map_or(String::new(), |r| format!(" ({r})"));
+            field(&mut report, "Repository", &format!("{url}{branch}"));
+        } else {
+            field(&mut report, "Repository", "No Git remote");
+        }
+    } else {
+        field(
+            &mut report,
+            "Workspace",
+            &format!(
+                "Empty · {} is not a Git repository. Use --dir to select one.",
+                dir.display()
+            ),
+        );
     }
     for (what, n) in found.counts() {
-        println!("  redacted in the conversation: {n} × {what}");
+        field(&mut report, "Redacted", &format!("{n} × {what}"));
     }
+    print!("{report}");
     if ask.dry_run {
+        println!("Dry run · nothing imported");
         return Ok(());
     }
 

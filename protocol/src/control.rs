@@ -10,6 +10,23 @@ pub mod pb {
     tonic::include_proto!("dirigent.control.v1");
 }
 
+/// Match tonic's default message limit. Heartbeats cross the web relay, unlike
+/// WebSocket control frames which terminate at the first proxy.
+pub const FRAME_LIMIT: usize = 4 * 1024 * 1024;
+pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const LINK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl pb::ControlFrame {
+    pub fn packet(body: pb::control_frame::Body) -> Vec<u8> {
+        use prost::Message;
+        Self {
+            body: Some(body),
+            worker_token: None,
+        }
+        .encode_to_vec()
+    }
+}
+
 /// The subject a player is, to chlive and in the session's grants.
 pub fn player_subject(player: &str) -> String {
     format!("player:{player}")
@@ -376,6 +393,34 @@ pub struct SessionInfo {
     pub worker: Option<String>,
     #[serde(default)]
     pub recovering: bool,
+    /// Best-effort control-plane diagnostics for this epoch, independent of chlive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<pb::Startup>,
+}
+
+impl pb::Startup {
+    pub fn failed(self) -> bool {
+        matches!(
+            self,
+            Self::LaunchFailed | Self::LeaseFailed | Self::EventsFailed | Self::WorkspaceFailed
+        )
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Unspecified => "Starting",
+            Self::Waiting => "Waiting for a compatible worker",
+            Self::Launching => "Launching the player",
+            Self::Acquiring => "Acquiring the session lease",
+            Self::Events => "Connecting to the event service",
+            Self::Workspace => "Preparing the workspace",
+            Self::Ready => "Ready",
+            Self::LaunchFailed => "Player launch failed. Check the worker runtime and directory permissions.",
+            Self::LeaseFailed => "Player did not acquire its lease. Check the worker log and control connection.",
+            Self::EventsFailed => "Could not open the session log. Check /live WebSocket access, TLS and event permissions.",
+            Self::WorkspaceFailed => "Workspace startup failed. Check the player log, repository access and storage.",
+        }
+    }
 }
 
 /// A user's part in a session.
@@ -417,6 +462,7 @@ mod tests {
             execution: None,
             worker: None,
             recovering: false,
+            startup: None,
         };
         let wire = serde_json::to_value(&info).unwrap();
         assert_eq!(

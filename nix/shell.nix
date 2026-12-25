@@ -413,6 +413,20 @@ in
         exec timeout 90 bun scripts/native-cutover.ts
       '';
     };
+    worker-faults = {
+      description = "Exercise startup, stop and recovery through faulty worker connections on the local dev stack";
+      runtimeInputs = [
+        dnvrState
+        pkgs.bun
+      ];
+      text = ''
+        cd "$DNVR_ROOT"
+        cargo build -q -p dirigent-cli -p dirigent-control -p dirigent-player || exit 1
+        export DIRIGENT_WEB_URL="$(dnvr-state get web.url)"
+        export DIRIGENT_CONTROL_URL="$(dnvr-state get control.grpcUrl)"
+        exec bun scripts/worker-faults.ts
+      '';
+    };
     e2e = {
       description = "Run the control plane's and the player's tests against the running stack (mock provider)";
       runtimeInputs = [ dnvrState ];
@@ -422,6 +436,7 @@ in
         # Match CI's package set so Cargo reuses the already built binaries and features.
         cargo build -q -p dirigent-control -p dirigent-player -p dirigent-cli || exit 1
         # One dependency graph. Run both suites even on failure, but never mask the first exit code.
+        export DIRIGENT_WEB_URL="$(dnvr-state get web.url)"
         DIRIGENT_E2E=1 exec cargo test --no-fail-fast -p dirigent-control -p dirigent-player e2e "$@"
       '';
     };

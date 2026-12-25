@@ -23,6 +23,8 @@ mod seal;
 mod secrets;
 mod settings;
 mod signin;
+mod socket;
+mod startup;
 mod system;
 mod token;
 mod workers;
@@ -289,6 +291,7 @@ struct Control {
     connections: AtomicU64,
     /// The hosts connected now: where sessions placed on them run.
     hosts: Hosts,
+    progress: startup::Progress,
     /// How long a web sign-in lasts unused (`--session-days`).
     sign_in_ttl: Duration,
     /// When it started (RFC 3339).
@@ -485,6 +488,7 @@ fn control(
         reserved_only,
         attached: Default::default(),
         hosts: Default::default(),
+        progress: Default::default(),
         connections: AtomicU64::new(0),
         sign_in_ttl,
         started: k8s_openapi::jiff::Timestamp::now().to_string(),
@@ -560,6 +564,7 @@ fn router(control: &'static Control) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/machines", get(get_machines))
         .route("/environments", get(workers::list))
+        .route("/connect", get(socket::upgrade))
         .route("/workers", get(workers::list))
         .route("/workers/grants", post(workers::grant))
         .route("/workers/enroll", post(workers::enroll))
@@ -1075,6 +1080,7 @@ async fn put_environment(
             "Stop the session before moving it".into(),
         )),
         Ok(true) => {
+            control.progress.clear(id);
             info!(session = %id, host, "session placed");
             Ok(StatusCode::NO_CONTENT)
         }
@@ -1749,7 +1755,10 @@ async fn list_sessions(
     Caller(caller): Caller,
 ) -> Result<Json<Vec<SessionInfo>>, Failed> {
     match control.store.sessions(&caller).await {
-        Ok(sessions) => Ok(Json(sessions)),
+        Ok(mut sessions) => {
+            control.progress.annotate(&mut sessions);
+            Ok(Json(sessions))
+        }
         Err(e) => Err(failed("listing the sessions", e)),
     }
 }
@@ -1760,7 +1769,10 @@ async fn get_session(
     Path(id): Path<Uuid>,
 ) -> Result<Json<SessionInfo>, Failed> {
     match control.store.session(id, &caller).await {
-        Ok(Some(info)) => Ok(Json(info)),
+        Ok(Some(mut info)) => {
+            control.progress.annotate(std::slice::from_mut(&mut info));
+            Ok(Json(info))
+        }
         Ok(None) => Err(not_found()),
         Err(e) => Err(failed(&format!("reading the session {id}"), e)),
     }
@@ -1800,6 +1812,7 @@ async fn stop_session(
         .map_err(|e| failed("stopping recovery", e))?;
     let attached = control.attached.lock().await;
     if let Some(a) = attached.get(&id) {
+        control.progress.clear(id);
         // a stop that's now stays so; a stop ends a move
         a.detach.send_modify(|d| {
             *d = Some(Detaching {
@@ -1811,6 +1824,9 @@ async fn stop_session(
         return Ok(StatusCode::NO_CONTENT);
     }
     let dropped = control.store.drop_lease(id).await;
+    if dropped.is_ok() {
+        control.progress.cancel(id, &control.hosts);
+    }
     drop(attached);
     match dropped {
         Ok(true) => {
@@ -2213,64 +2229,15 @@ impl Players for Lessor {
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or_else(|| Status::unauthenticated("worker credential required"))?
             .to_owned();
-        let mut inbound = request.into_inner();
-        let first = tokio::time::timeout(ASK_TIMEOUT, inbound.message())
-            .await
-            .map_err(|_| Status::deadline_exceeded("no Hello"))??;
-        let Some(pb::FromHost {
-            msg: Some(pb::from_host::Msg::Hello(hello)),
-        }) = first
-        else {
-            return Err(Status::invalid_argument("the first message is a Hello"));
-        };
-        if hello.name.is_empty() {
-            return Err(Status::invalid_argument("a host has a name"));
-        }
-        let (tx, rx) = mpsc::channel(16);
-        let had = hello.sessions.clone();
-        let (owner, shared, host) = workers::connect(control, &token, hello, tx).await?;
-        let mut close = host.close.subscribe();
-        info!(
-            owner,
-            host = host.hello.name,
-            os = host.hello.os,
-            "host connected"
-        );
-        tokio::spawn(async move {
-            // what it has of sessions that are gone, or aren't its user's
-            for session in had.iter().filter_map(|s| Uuid::parse_str(s).ok()) {
-                let gone = if shared {
-                    matches!(control.store.placement(session).await, Ok(None))
-                } else {
-                    matches!(
-                        control.store.role(session, &owner).await,
-                        Ok(None | Some(Role::Viewer))
-                    )
-                };
-                if gone {
-                    let _ = host.forget(session).await;
-                }
-            }
-            while !*close.borrow_and_update() {
-                match tokio::select! { r=inbound.message()=>r, _=close.changed()=>break } {
-                    Ok(Some(pb::FromHost { msg: Some(msg) })) => match msg {
-                        pb::from_host::Msg::Started(s) => host.answered(&s.player, Ok(())),
-                        pb::from_host::Msg::StartFailed(f) => {
-                            host.answered(&f.player, Err(f.error))
-                        }
-                        pb::from_host::Msg::Hello(_) => warn!(owner, "a host said Hello twice"),
-                    },
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
-                }
-            }
-            control.hosts.disconnect(&host);
-            info!(owner, host = host.hello.name, "host disconnected");
-        });
-        Ok(Response::new(ReceiverStream::new(rx)))
+        worker_stream(
+            control,
+            token,
+            socket::Incoming::Grpc(Box::new(request.into_inner())),
+        )
+        .await
+        .map(Response::new)
     }
 
-    /// A warm player waits to be given a session.
     async fn wait(
         &self,
         request: Request<pb::WaitRequest>,
@@ -2280,114 +2247,182 @@ impl Players for Lessor {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
-    /// A player asks for a session; held, it keeps it until it ends its stream (giving it back)
-    /// or the call breaks (keeping it for the grace period). Once the session is stopped, the
-    /// player is told to detach.
     async fn lease(
         &self,
         request: Request<Streaming<pb::FromPlayer>>,
     ) -> Result<Response<Self::LeaseStream>, Status> {
-        let control = self.0;
-        let mut inbound = request.into_inner();
-        let first = tokio::time::timeout(ASK_TIMEOUT, inbound.message())
-            .await
-            .map_err(|_| Status::deadline_exceeded("no Acquire"))??;
-        let Some(pb::FromPlayer {
-            msg: Some(pb::from_player::Msg::Acquire(ask)),
-        }) = first
-        else {
-            return Err(Status::invalid_argument("the first message is an Acquire"));
-        };
-        let session = Uuid::parse_str(&ask.session).map_err(|_| {
-            Status::invalid_argument(format!("{:?} isn't a session id", ask.session))
-        })?;
-        let subject = player_subject(&ask.player);
-        // the lease reserved for it, which its token says is its (its id is in the session's
-        // log, for anyone who reads it to see)
-        let reserved = ask.epoch.is_some()
-            && ask
-                .token
-                .as_deref()
-                .is_some_and(|t| control.auth.signer.leases(t, &ask.session, &subject));
-        if control.reserved_only && !reserved {
-            return Err(Status::permission_denied(
-                "control leases sessions only to the players it started",
-            ));
-        }
-        let conn = control.connections.fetch_add(1, Ordering::Relaxed);
-        let mut attached = control.attached.lock().await;
-        let (epoch, spec, owner) = match control
-            .store
-            .acquire(session, &subject, ask.epoch, reserved)
-            .await
-        {
-            Ok(Acquire::Acquired(epoch, spec, owner)) => {
-                // its VM came up (in the cluster's system, if it was started with it; on the stock
-                // image, if it was started again so, which says the system is broken)
-                if let Some(system) = &control.system {
-                    if system.came(session, epoch) {
-                        tokio::spawn(system::broken(control, session));
-                    }
-                }
-                (epoch, spec, owner)
-            }
-            Ok(Acquire::Held) => {
-                return Err(Status::failed_precondition(
-                    "another player holds the session",
-                ))
-            }
-            Ok(Acquire::Unknown) => return Err(Status::not_found("no such session")),
-            Ok(Acquire::Archived) => {
-                return Err(Status::failed_precondition("the session is archived"))
-            }
-            Ok(Acquire::Lost) => {
-                info!(session = %session, subject, "lease lost");
-                return Err(Status::aborted("the lease is gone"));
-            }
-            Err(e) => {
-                error!(session = %session, subject, "acquiring a lease: {e:#}");
-                return Err(match leases::unavailable(&e) {
-                    true => Status::unavailable(format!("{e:#}")),
-                    false => Status::internal(format!("{e:#}")),
-                });
-            }
-        };
-        info!(session = %session, subject, epoch, "lease held");
-        let (detach, detached) = watch::channel(None);
-        attached.insert(
-            session,
-            Attached {
-                conn,
-                detach,
-                subject: subject.clone(),
-            },
-        );
-        drop(attached);
-        let (tx, rx) = mpsc::channel(4);
-        let held = Held {
-            session,
-            subject,
-            owner,
-            // a dirigent acts as its owner
-            delegate: spec.part == Part::Dirigent,
-            settings: spec.settings(),
-            repo: match &spec.source {
-                Some(Source::Git { url, .. }) => Repo::parse(url),
-                None => None,
-            },
-            conn,
-        };
-        let acquired = pb::ToPlayer {
-            msg: Some(pb::to_player::Msg::Acquired(pb::Acquired {
-                epoch,
-                spec: Some(spec.into()),
-                tokens: Some(tokens(control, &held, false).await),
-            })),
-        };
-        tx.send(Ok(acquired)).await.expect("the receiver is here");
-        tokio::spawn(hold(control, held, inbound, tx, detached));
-        Ok(Response::new(ReceiverStream::new(rx)))
+        lease_stream(
+            self.0,
+            socket::Incoming::Grpc(Box::new(request.into_inner())),
+        )
+        .await
+        .map(Response::new)
     }
+}
+
+async fn worker_stream(
+    control: &'static Control,
+    token: String,
+    mut inbound: socket::Incoming<pb::FromHost>,
+) -> Result<ReceiverStream<Result<pb::ToHost, Status>>, Status> {
+    let first = tokio::time::timeout(ASK_TIMEOUT, inbound.message())
+        .await
+        .map_err(|_| Status::deadline_exceeded("no Hello"))??;
+    let Some(pb::FromHost {
+        msg: Some(pb::from_host::Msg::Hello(hello)),
+    }) = first
+    else {
+        return Err(Status::invalid_argument("the first message is a Hello"));
+    };
+    if hello.name.is_empty() {
+        return Err(Status::invalid_argument("a host has a name"));
+    }
+    let (tx, rx) = mpsc::channel(16);
+    let had = hello.sessions.clone();
+    let (owner, shared, host) = workers::connect(control, &token, hello, tx).await?;
+    let mut close = host.close.subscribe();
+    info!(
+        owner,
+        host = host.hello.name,
+        os = host.hello.os,
+        "host connected"
+    );
+    tokio::spawn(async move {
+        // what it has of sessions that are gone, or aren't its user's
+        for session in had.iter().filter_map(|s| Uuid::parse_str(s).ok()) {
+            let gone = if shared {
+                matches!(control.store.placement(session).await, Ok(None))
+            } else {
+                matches!(
+                    control.store.role(session, &owner).await,
+                    Ok(None | Some(Role::Viewer))
+                )
+            };
+            if gone {
+                let _ = host.forget(session).await;
+            }
+        }
+        while !*close.borrow_and_update() {
+            match tokio::select! { r=inbound.message()=>r, _=close.changed()=>break } {
+                Ok(Some(pb::FromHost { msg: Some(msg) })) => match msg {
+                    pb::from_host::Msg::Started(s) => host.answered(&s.player, Ok(())),
+                    pb::from_host::Msg::StartFailed(f) => host.answered(&f.player, Err(f.error)),
+                    pb::from_host::Msg::Hello(_) => warn!(owner, "a host said Hello twice"),
+                },
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        control.hosts.disconnect(&host);
+        info!(owner, host = host.hello.name, "host disconnected");
+    });
+    Ok(ReceiverStream::new(rx))
+}
+
+/// One lease implementation for internal gRPC and external WebSocket players.
+async fn lease_stream(
+    control: &'static Control,
+    mut inbound: socket::Incoming<pb::FromPlayer>,
+) -> Result<ReceiverStream<Result<pb::ToPlayer, Status>>, Status> {
+    let first = tokio::time::timeout(ASK_TIMEOUT, inbound.message())
+        .await
+        .map_err(|_| Status::deadline_exceeded("no Acquire"))??;
+    let Some(pb::FromPlayer {
+        msg: Some(pb::from_player::Msg::Acquire(ask)),
+    }) = first
+    else {
+        return Err(Status::invalid_argument("the first message is an Acquire"));
+    };
+    let session = Uuid::parse_str(&ask.session)
+        .map_err(|_| Status::invalid_argument(format!("{:?} isn't a session id", ask.session)))?;
+    let subject = player_subject(&ask.player);
+    // the lease reserved for it, which its token says is its (its id is in the session's
+    // log, for anyone who reads it to see)
+    let reserved = ask.epoch.is_some()
+        && ask
+            .token
+            .as_deref()
+            .is_some_and(|t| control.auth.signer.leases(t, &ask.session, &subject));
+    if (control.reserved_only || matches!(&inbound, socket::Incoming::Web(_))) && !reserved {
+        return Err(Status::permission_denied(
+            "control leases sessions only to the players it started",
+        ));
+    }
+    let conn = control.connections.fetch_add(1, Ordering::Relaxed);
+    let mut attached = control.attached.lock().await;
+    let (epoch, spec, owner) = match control
+        .store
+        .acquire(session, &subject, ask.epoch, reserved)
+        .await
+    {
+        Ok(Acquire::Acquired(epoch, spec, owner)) => {
+            // its VM came up (in the cluster's system, if it was started with it; on the stock
+            // image, if it was started again so, which says the system is broken)
+            if let Some(system) = &control.system {
+                if system.came(session, epoch) {
+                    tokio::spawn(system::broken(control, session));
+                }
+            }
+            (epoch, spec, owner)
+        }
+        Ok(Acquire::Held) => {
+            return Err(Status::failed_precondition(
+                "another player holds the session",
+            ))
+        }
+        Ok(Acquire::Unknown) => return Err(Status::not_found("no such session")),
+        Ok(Acquire::Archived) => {
+            return Err(Status::failed_precondition("the session is archived"))
+        }
+        Ok(Acquire::Lost) => {
+            info!(session = %session, subject, "lease lost");
+            return Err(Status::aborted("the lease is gone"));
+        }
+        Err(e) => {
+            error!(session = %session, subject, "acquiring a lease: {e:#}");
+            return Err(match leases::unavailable(&e) {
+                true => Status::unavailable(format!("{e:#}")),
+                false => Status::internal(format!("{e:#}")),
+            });
+        }
+    };
+    info!(session = %session, subject, epoch, "lease held");
+    control.progress.acquired(session, epoch);
+    let (detach, detached) = watch::channel(None);
+    attached.insert(
+        session,
+        Attached {
+            conn,
+            detach,
+            subject: subject.clone(),
+        },
+    );
+    drop(attached);
+    let (tx, rx) = mpsc::channel(4);
+    let held = Held {
+        epoch,
+        session,
+        subject,
+        owner,
+        // a dirigent acts as its owner
+        delegate: spec.part == Part::Dirigent,
+        settings: spec.settings(),
+        repo: match &spec.source {
+            Some(Source::Git { url, .. }) => Repo::parse(url),
+            None => None,
+        },
+        conn,
+    };
+    let acquired = pb::ToPlayer {
+        msg: Some(pb::to_player::Msg::Acquired(pb::Acquired {
+            epoch,
+            spec: Some(spec.into()),
+            tokens: Some(tokens(control, &held, false).await),
+        })),
+    };
+    tx.send(Ok(acquired)).await.expect("the receiver is here");
+    tokio::spawn(hold(control, held, inbound, tx, detached));
+    Ok(ReceiverStream::new(rx))
 }
 
 /// The player's credentials: as its subject, and, a dirigent's, as its owner too; a
@@ -2493,6 +2528,7 @@ async fn session_secrets(
 
 /// A lease held on a call.
 struct Held {
+    epoch: i64,
     session: Uuid,
     /// The player's.
     subject: String,
@@ -2537,7 +2573,7 @@ impl Held {
 async fn hold(
     control: &'static Control,
     mut held: Held,
-    mut inbound: Streaming<pb::FromPlayer>,
+    mut inbound: socket::Incoming<pb::FromPlayer>,
     tx: mpsc::Sender<Result<pb::ToPlayer, Status>>,
     mut detached: watch::Receiver<Option<Detaching>>,
 ) {
@@ -2590,6 +2626,14 @@ async fn hold(
                 }
             }
             msg = inbound.message() => match msg {
+                Ok(Some(pb::FromPlayer { msg: Some(pb::from_player::Msg::Startup(value)) })) => {
+                    if let Ok(phase) = pb::Startup::try_from(value) {
+                        let current = control.attached.lock().await;
+                        if current.get(&session).is_some_and(|a| a.conn == conn && a.detach.borrow().is_none()) {
+                            control.progress.report(session, held.epoch, phase);
+                        }
+                    }
+                }
                 Ok(Some(pb::FromPlayer { msg: Some(pb::from_player::Msg::Handoff(_)) })) => {
                     handoff = true;
                 }

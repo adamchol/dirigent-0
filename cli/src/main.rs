@@ -10,6 +10,7 @@ mod host;
 mod import;
 mod loopback;
 mod oauth;
+mod output;
 mod sync;
 mod version;
 
@@ -195,8 +196,12 @@ enum HostCommand {
         #[arg(long)]
         shared: bool,
     },
-    /// List visible workers and their identifiers.
-    List,
+    /// List workers, availability and capacity.
+    List {
+        /// Print the worker records as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Finish existing sessions but take no more.
     Drain { id: String },
     /// Accept work again.
@@ -205,9 +210,12 @@ enum HostCommand {
     Revoke { id: String },
     /// Forget the local machine credential. Revoke it separately on control.
     Logout,
-    /// What of the worker runs here: its service, whether control has it connected,
-    /// the sessions running here and their directories, the last problems in its log.
+    /// Show this worker's connection, service and sessions.
     Status {
+        /// Include service paths, retained workspaces and recent log entries.
+        #[arg(short, long)]
+        verbose: bool,
+        /// Print the full report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -377,27 +385,45 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Whoami => {
             let mut api = Api::signed_in(http)?;
             let me: Me = api.get("/me").await?;
-            println!("{} at {}", me.subject, api.creds.api);
             let about: version::About = api.get("/about").await?;
-            println!(
-                "dirigent {}, this CLI {}",
-                about.control.version,
-                dirigent_player::version()
-            );
-            match me.chatgpt {
-                None => println!("ChatGPT: not linked (dirigent link chatgpt)"),
+            let chatgpt = match me.chatgpt {
+                None => "Not linked · dirigent link chatgpt".into(),
                 Some(Link {
                     email,
                     broken: None,
-                }) => println!("ChatGPT: {email}"),
+                }) => email,
                 Some(Link {
                     email,
                     broken: Some(why),
-                }) => println!("ChatGPT: {email}, broken: {why} (dirigent link chatgpt)"),
-            }
-            match me.anthropic {
-                Some(Hint { hint }) => println!("Anthropic: your key …{hint}"),
-                None => println!("Anthropic: no key (dirigent link anthropic)"),
+                }) => format!("{email} · {why} · dirigent link chatgpt"),
+            };
+            let anthropic = me.anthropic.map_or_else(
+                || "no key · dirigent link anthropic".to_string(),
+                |h| format!("your key …{}", h.hint),
+            );
+            if output::interactive() {
+                let mut out = format!("{}\n", output::title(&me.subject));
+                output::field(&mut out, "Server", &api.creds.api);
+                output::field(
+                    &mut out,
+                    "Version",
+                    &format!(
+                        "{} server · {} CLI",
+                        about.control.version,
+                        dirigent_player::version()
+                    ),
+                );
+                output::field(&mut out, "ChatGPT", &chatgpt);
+                output::field(&mut out, "Anthropic", &anthropic);
+                print!("{out}");
+            } else {
+                println!("{} at {}", me.subject, api.creds.api);
+                println!(
+                    "dirigent {}, this CLI {}",
+                    about.control.version,
+                    dirigent_player::version()
+                );
+                println!("ChatGPT: {chatgpt}\nAnthropic: {anthropic}");
             }
         }
         Command::Link {
@@ -464,6 +490,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 SecretCommand::List { session } => {
                     let names: Vec<String> = api.get(&base(&session)).await?;
+                    if names.is_empty() && output::interactive() {
+                        println!("No secrets set. Use dirigent secret set NAME.");
+                    }
                     for name in names {
                         println!("{name}");
                     }
@@ -491,7 +520,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 // the CLI's own, whatever the dirigent's
                 (Err(e), _) => {
-                    println!("cli {cli}");
+                    if json {
+                        println!("{}", json!({"cli": cli}));
+                    } else {
+                        println!("CLI  {cli}");
+                    }
                     return Err(e);
                 }
             }
@@ -499,8 +532,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Models => {
             let mut api = Api::signed_in(http)?;
             let models: Vec<Model> = api.get("/links/chatgpt/models").await?;
+            let width = models
+                .iter()
+                .map(|m| m.slug.chars().count())
+                .max()
+                .unwrap_or(0);
+            if models.is_empty() && output::interactive() {
+                println!("No ChatGPT models available.");
+            }
             for m in models {
-                println!("{}\t{}", m.slug, m.display_name);
+                if output::interactive() {
+                    println!(
+                        "{}  {}",
+                        output::title(&format!("{:<width$}", m.slug)),
+                        output::clean(&m.display_name)
+                    );
+                } else {
+                    println!("{}\t{}", m.slug, m.display_name);
+                }
             }
         }
         Command::Sync {
@@ -518,7 +567,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                             tracing_subscriber::EnvFilter::try_from_default_env()
                                 .unwrap_or_else(|_| "dirigent=info".into()),
                         )
-                        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+                        .with_writer(std::io::stderr)
+                        .with_target(false)
+                        .with_ansi(
+                            std::io::IsTerminal::is_terminal(&std::io::stderr())
+                                && std::env::var_os("NO_COLOR").is_none(),
+                        )
                         .init();
                     let up = match command {
                         HostCommand::Up(args) => Some(args),
@@ -529,7 +583,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 HostCommand::Grant { file, shared } => {
                     enroll::grant(Api::signed_in(http)?, &file, shared).await?
                 }
-                HostCommand::List => enroll::list(Api::signed_in(http)?).await?,
+                HostCommand::List { json } => enroll::list(Api::signed_in(http)?, json).await?,
                 HostCommand::Drain { id } => {
                     enroll::policy(Api::signed_in(http)?, &id, Some(true)).await?
                 }
@@ -539,13 +593,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 HostCommand::Revoke { id } => {
                     enroll::policy(Api::signed_in(http)?, &id, None).await?
                 }
-                HostCommand::Logout => credentials::remove(&enroll::path()?)?,
+                HostCommand::Logout => {
+                    credentials::remove(&enroll::path()?)?;
+                    eprintln!(
+                        "Local worker credential removed. This does not revoke a remote registration."
+                    );
+                }
                 HostCommand::Down => service::uninstall().await?,
-                HostCommand::Status { json } => {
+                HostCommand::Status { json, verbose } => {
                     let status = host::status::status(http).await?;
                     match json {
                         true => println!("{}", serde_json::to_string_pretty(&status)?),
-                        false => print!("{}", host::status::render(&status)),
+                        false => print!("{}", host::status::render(&status, verbose)),
                     }
                 }
             }

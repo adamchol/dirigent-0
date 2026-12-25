@@ -263,9 +263,8 @@ web:
     timeouts: {}
     annotations: {}
 
-# Outbound workers authenticate with machine credentials. Expose Host and Lease over
-# gRPC at the web origin, or configure `players` in worker.toml for a private route.
-# `chlive` in worker.toml can point directly at the event service instead of /live.
+# Legacy public gRPC routing only. Workers use the existing web /connect WebSocket
+# by default. A private control_grpc override also needs no public gRPC route.
 hosts:
   expose: false
   # The players' own Ingress (beside the web's, at its host and TLS), for an Ingress controller

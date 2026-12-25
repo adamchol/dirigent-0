@@ -34,6 +34,22 @@ service Players {
   rpc Host(stream FromHost) returns (stream ToHost);
 }
 
+// One binary WebSocket message per frame at /connect. The first Data carries
+// FromHost.Hello with a machine credential, or FromPlayer.Acquire without it.
+// Subsequent Data frames carry the same protobufs as the corresponding RPC.
+// Ready confirms admission; only Finish ends a stream cleanly (never TCP EOF).
+message ControlFrame {
+  oneof body {
+    bytes data = 1;
+    bool ready = 2;
+    bool finish = 3;
+    int32 status = 4; // terminal RPC status code, without private server details
+    bool ping = 5;
+    bool pong = 6;
+  }
+  optional string worker_token = 7; // first frame only, never in URLs or proxy headers
+}
+
 message WaitRequest {
   string player = 1;
   // The system its machine runs (/run/current-system's store path), if it can tell.
@@ -47,11 +63,28 @@ message Assigned {
   string token = 3;
 }
 
+// Reported on the lease, not in the journal it may be impossible to reach.
+// A closed vocabulary prevents sending credentials or tool errors to viewers.
+enum Startup {
+  STARTUP_UNSPECIFIED = 0;
+  STARTUP_WAITING = 1;
+  STARTUP_LAUNCHING = 2;
+  STARTUP_ACQUIRING = 3;
+  STARTUP_EVENTS = 4;
+  STARTUP_WORKSPACE = 5;
+  STARTUP_READY = 6;
+  STARTUP_LAUNCH_FAILED = 7;
+  STARTUP_LEASE_FAILED = 8;
+  STARTUP_EVENTS_FAILED = 9;
+  STARTUP_WORKSPACE_FAILED = 10;
+}
+
 message FromPlayer {
   oneof msg {
     Acquire acquire = 1;
     Handoff handoff = 2;
     RefreshTokens refresh_tokens = 3;
+    Startup startup = 4;
   }
 }
 
@@ -233,7 +266,15 @@ message ToHost {
   oneof msg {
     Start start = 1;
     Forget forget = 2;
+    CancelStart cancel_start = 3;
   }
+}
+
+// Sent only after removing an unclaimed reservation. Match both IDs: a
+// replacement may already be starting on the same worker.
+message CancelStart {
+  string session = 1;
+  string player = 2;
 }
 
 // Start a player for `session`, where the lease for its `epoch` waits for `player`, which takes

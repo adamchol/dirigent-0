@@ -68,7 +68,7 @@ impl Config {
             }
         }
         if self.native {
-            warn!("no container engine available; advertising only explicitly enabled native execution");
+            info!("Native only · no running Podman or Docker engine found");
             self.no_container = true;
             return Ok(());
         }
@@ -219,7 +219,7 @@ pub fn command(
                 "run",
                 "--rm",
                 "--name",
-                &format!("dirigent-{}", s.session),
+                &format!("dirigent-{}", s.player),
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
                 "--cpus",
@@ -255,7 +255,7 @@ pub fn command(
 /// CPU and memory are enforced by the engine's cgroups.
 pub async fn wait(
     child: &mut tokio::process::Child,
-    session: &str,
+    player: &str,
     engine: Option<String>,
     workspace: &Path,
     disk: u32,
@@ -277,9 +277,9 @@ pub async fn wait(
                 .ok()
         });
         if kib.is_some_and(|k| k > u64::from(disk) * 1024 * 1024) {
-            warn!(session, disk, "container workspace exceeded disk budget");
+            warn!(player, disk, "container workspace exceeded disk budget");
             let _ = Command::new(&engine)
-                .args(["stop", &format!("dirigent-{session}")])
+                .args(["stop", &format!("dirigent-{player}")])
                 .status()
                 .await;
             return child.wait().await;
