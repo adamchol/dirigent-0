@@ -54,6 +54,30 @@ export interface SessionInfo {
   execution?: Execution;
   worker?: string;
   recovering?: boolean;
+  startup?: StartupPhase;
+}
+
+const progress = {
+  waiting: "Waiting for a compatible worker…",
+  launching: "Launching the player…",
+  acquiring: "Acquiring the session lease…",
+  events: "Connecting to the event service…",
+  workspace: "Preparing the workspace…",
+  ready: "",
+};
+const failures = {
+  launch_failed: "Check the worker runtime and directory permissions.",
+  lease_failed: "The player couldn't acquire its lease. Check the worker's control connection.",
+  events_failed: "The player couldn't open the session log. Check /live WebSocket access, TLS and event permissions.",
+  workspace_failed: "Check repository access, storage and the player's log.",
+};
+export type StartupPhase = keyof typeof progress | keyof typeof failures;
+
+// Control is authoritative even when the journal itself is unavailable.
+export function startupStatus(phase?: StartupPhase) {
+  if (!phase) return {};
+  if (Object.hasOwn(failures, phase)) return { failure: failures[phase as keyof typeof failures] };
+  return { label: progress[phase as keyof typeof progress] };
 }
 
 /** How control knows its callers (`GET /auth`). */

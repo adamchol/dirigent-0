@@ -199,14 +199,20 @@ async fn write(client: LiveClient, mut queue: mpsc::UnboundedReceiver<Write>) {
 #[async_trait]
 impl Session for ChliveSession {
     async fn load(&mut self) -> anyhow::Result<Vec<(String, Event)>> {
-        self.attach().await?;
-        let (rows, live) = self
-            .client
-            .query(LOG_QUERY)
-            .param("session", &self.id)
-            .history::<EventRow>()
-            .await
-            .context("subscribing to the session's log")?;
+        // Offline inserts can stay queued without ever returning an error. Bound
+        // the whole operation, including the first subscription and its history.
+        let opening = async {
+            self.attach().await?;
+            self.client
+                .query(LOG_QUERY)
+                .param("session", &self.id)
+                .history::<EventRow>()
+                .await
+                .context("subscribing to the session's log")
+        };
+        let (rows, live) = tokio::time::timeout(GRANT_WAIT, opening).await.context(
+            "event service timed out after 30s; check /live, TLS and event permissions",
+        )??;
         let mut events = Vec::with_capacity(rows.len());
         for row in rows.iter() {
             let ev = row
@@ -1386,20 +1392,79 @@ mod e2e {
 
     #[tokio::test]
     async fn e2e_a_session_placed_on_a_host_runs_there_and_moves_back_with_its_files() {
+        worker_roundtrip(false).await;
+    }
+
+    #[tokio::test]
+    async fn e2e_websocket_rejects_bad_workers_and_unreserved_players() {
+        let Some(stack) = stack() else { return };
+        let origin = std::env::var("DIRIGENT_WEB_URL").unwrap();
+        let url = format!("{}/connect", origin.replacen("http", "ws", 1));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        use dirigent_protocol::control::pb;
+        tx.send(pb::FromHost {
+            msg: Some(pb::from_host::Msg::Hello(pb::Hello {
+                name: "unknown".into(),
+                slots: 1,
+                container: true,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let rejected = crate::control_socket::open::<_, pb::ToHost>(&url, Some(new_id()), rx)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            rejected.downcast_ref::<tonic::Status>().unwrap().code(),
+            tonic::Code::Unauthenticated
+        );
+        // Unlike the private dev gRPC port, /connect must always require a reservation.
+        let session = new_session(&stack).await;
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            Lease::acquire(&url, &session, &new_id(), None, None),
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert!(
+            matches!(refused.downcast_ref::<Refused>(), Some(Refused::Unreserved)),
+            "{refused:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_worker_and_lease_over_http1_websocket_proxy() {
+        worker_roundtrip(true).await;
+    }
+
+    async fn worker_roundtrip(web: bool) {
         let Some(stack) = stack() else { return };
         let tmp = tempfile::tempdir().unwrap();
         let name = format!("e2e-{}", &new_id()[..8]);
         let creds = tmp.path().join("credentials.json");
-        let signed_in =
-            serde_json::json!({ "api": stack.control, "mode": "declared", "subject": USER });
+        let (endpoint, overrides) = if web {
+            let url = std::env::var("DIRIGENT_WEB_URL").expect("dnvr e2e publishes web.url");
+            (format!("{url}/api"), String::new())
+        } else {
+            (
+                stack.control.clone(),
+                format!(
+                    "chlive = {:?}\ncontrol_grpc = {:?}\n",
+                    stack.chlive, stack.control_ws
+                ),
+            )
+        };
+        let signed_in = serde_json::json!({ "api": endpoint, "mode": "declared", "subject": USER });
         std::fs::write(&creds, signed_in.to_string()).unwrap();
         let roots = tmp.path().join("sessions");
-        let config = tmp.path().join("host.toml");
+        let config = tmp.path().join("worker.toml");
         let host_toml = format!(
-            "name = {name:?}\nchlive = {:?}\nplayers = {:?}\nroots = [{:?}]\nslots = 1\n\
+            "name = {name:?}\n{overrides}roots = [{:?}]\nslots = 1\n\
              native = true\nno_container = true\nplayer_args = [\"--mock\"]\n",
-            stack.chlive,
-            stack.control_ws,
             roots.display().to_string(),
         );
         std::fs::write(&config, host_toml).unwrap();
@@ -1409,7 +1474,7 @@ mod e2e {
         ))
         .args(["worker", "up", "--foreground"])
         .env("DIRIGENT_CREDENTIALS", &creds)
-        .env("DIRIGENT_HOST_CONFIG", &config)
+        .env("DIRIGENT_WORKER_CONFIG", &config)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)

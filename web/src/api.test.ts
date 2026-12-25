@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 
-import { onGithub, placements, type Worker } from "./api.ts";
+import { onGithub, placements, startupStatus, type Worker } from "./api.ts";
+
+test("control reports event failures without any journal rows", () => {
+  expect(startupStatus("events").label).toContain("event service");
+  expect(startupStatus("events_failed").failure).toContain("/live");
+  expect(startupStatus("lease_failed").failure).toContain("lease");
+  expect(startupStatus("ready").label).toBe("");
+  expect(startupStatus().failure).toBeUndefined();
+});
 
 test("automatic placement is only for containers, and native requires an online personal worker", () => {
   const personal: Worker = { id: "mac", name: "studio", mine: true, shared: false, online: true, native: true,

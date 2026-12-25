@@ -478,7 +478,7 @@ impl Store {
             .db()
             .await?
             .query_opt(
-                "SELECT o.subject, s.environment, s.execution, s.resume_worker, EXISTS(SELECT FROM dirigent.session_access a WHERE a.session_id=s.id AND a.role='player' AND (a.expires_at IS NULL OR a.expires_at>now())) FROM dirigent.sessions s \
+                "SELECT o.subject, s.environment, s.execution, s.resume_worker, EXISTS(SELECT FROM dirigent.session_access a WHERE a.session_id=s.id AND a.role='player' AND (a.expires_at IS NULL OR a.expires_at>now())), s.epoch FROM dirigent.sessions s \
                  JOIN dirigent.session_access o ON o.session_id = s.id AND o.role = 'owner' \
                  WHERE s.id = $1",
                 &[&id],
@@ -494,6 +494,7 @@ impl Store {
                     .transpose()?,
                 resume: r.get(3),
                 active: r.get(4),
+                epoch: r.get(5),
             })
         })
         .transpose()
@@ -1454,6 +1455,7 @@ fn session_info(row: &Row) -> anyhow::Result<SessionInfo> {
         created: row.get(8),
         secrets: row.get(9),
         archived: row.get(10),
+        startup: None,
         environment: row.get(11),
         execution: row
             .get::<_, Option<serde_json::Value>>(12)

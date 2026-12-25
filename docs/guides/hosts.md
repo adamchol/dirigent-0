@@ -66,7 +66,7 @@ name = "studio"
 roots = ["~/dirigent"]
 slots = 3
 labels = ["xcode"]
-# players = "https://control.example.com"  # outbound Host and Lease gRPC
+# control_grpc = "http://dirigent-control:8091" # optional direct route on a trusted tailnet
 # chlive = "wss://events.example.com/live" # direct event path
 # engine = "podman"                       # otherwise Podman, then Docker
 # image = "registry.example.com/dirigent-runtime:VERSION"
@@ -80,7 +80,7 @@ labels = ["xcode"]
 # kopia_token_file = "/run/secrets/kopia"
 ```
 
-`url` gives the API at `/api`, WebSocket at `/live` and players' gRPC at the origin (`hosts.expose` in the chart). Override `api`, `players` or `chlive` for a private route, such as a tailnet. Each player opens its own WebSocket, not a tunnel through the worker or control. With an explicit direct chlive address and a web API, the player tries the web proxy instead if direct TCP connection fails at startup. Both routes must serve the same install. Make sure the addresses work **from inside containers**, where loopback is not the worker. The stock runtime image is `ghcr.io/adamchol/dirigent-runtime` with the CLI release tag (`master` in development); `nix build .#runtime-image` builds it locally.
+`url` gives the API at `/api`, worker control and player leases at `/connect`, and chlive events at `/live`. The latter two use separate WebSockets. The same HTTP/1.1 web proxy works for both; no public gRPC route is required. Upgrade web, control, the CLI and the worker runtime together. To keep direct gRPC, set `control_grpc` (`controlGrpc` in Home Manager or NixOS); the old `players` name remains an alias. Remove the override to use WebSocket. A direct override never silently falls back to another control endpoint. Each player connects to chlive independently. With an explicit direct chlive address and a web API, the player tries the web proxy instead if direct TCP connection fails at startup. Both routes must serve the same install. Make sure the addresses work **from inside containers**, where loopback is not the worker. The stock runtime image is `ghcr.io/adamchol/dirigent-runtime` with the CLI release tag (`master` in development); `nix build .#runtime-image` builds it locally.
 
 For declarative setup import `dirigent.homeManagerModules.dirigent-worker` or `dirigent.nixosModules.dirigent-worker` and configure `services.dirigent-worker`. On NixOS set `user` and provision the account's engine (including subordinate IDs and delegated cgroups where required). `enrollmentFile` is a path string, never a secret literal. The modules also accept `package`, `path`, `playerArgs`, `environment`, `native`, `noContainer`, `allow`, `allowAll`, `kopiaTokenFile`, the endpoint names, `engine`, `image`, `slots`, `cpu`, `memory`, `disk`, `labels`, `roots` and `name`.
 

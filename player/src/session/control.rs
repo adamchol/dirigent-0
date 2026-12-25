@@ -1,4 +1,4 @@
-//! The player's lease on its session, from the control plane: a gRPC call (`Players.Lease`, see
+//! The player's lease on its session, from the control plane: a WebSocket or gRPC call (`Players.Lease`, see
 //! `protocol/proto`), held for as long as the call is open. A broken call is made again and the
 //! lease resumed; if control says it's gone, the lease is lost and the player must stop. Once the
 //! session is stopped, control tells the player to detach ([`Lease::detach`]). The lease comes
@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use super::socket::{self, Inbound};
 use anyhow::Context;
 use dirigent_protocol::control::pb::players_client::PlayersClient;
 use dirigent_protocol::control::{pb, SessionSpec, Settings};
@@ -15,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
-use tonic::{Code, Streaming};
+use tonic::Code;
 use tracing::{info, warn};
 
 /// The connection to control is pinged this often, and counts as broken when a ping goes
@@ -37,6 +38,7 @@ pub struct Lease {
     settings: watch::Receiver<Settings>,
     /// Asks control for credentials afresh; `true`: the access token was refused.
     refresh: mpsc::Sender<bool>,
+    startup: watch::Sender<pb::Startup>,
     lost: CancellationToken,
     /// Ends the call; `true`: handing the session over first.
     release: Option<oneshot::Sender<bool>>,
@@ -47,7 +49,7 @@ pub struct Lease {
 /// A held lease's call: the player's stream to control, and control's to it.
 struct Call {
     tx: mpsc::Sender<pb::FromPlayer>,
-    rx: Streaming<pb::ToPlayer>,
+    rx: Inbound<pb::ToPlayer>,
 }
 
 impl Lease {
@@ -92,6 +94,7 @@ impl Lease {
         let (tokens_tx, tokens) = watch::channel(tokens);
         let (settings_tx, settings) = watch::channel(spec.settings());
         let (refresh, refreshes) = mpsc::channel(4);
+        let (startup, stages) = watch::channel(pb::Startup::Unspecified);
         let task = tokio::spawn(keep(
             url.to_string(),
             ask(Some(epoch)),
@@ -102,6 +105,7 @@ impl Lease {
             tokens_tx,
             settings_tx,
             refreshes,
+            stages,
         ));
         Ok(Lease {
             epoch,
@@ -109,11 +113,21 @@ impl Lease {
             tokens,
             settings,
             refresh,
+            startup,
             lost,
             release: Some(release),
             detach: detached,
             task,
         })
+    }
+
+    pub fn progress(&self, phase: pb::Startup) {
+        info!(?phase, "player startup");
+        self.startup.send_replace(phase);
+    }
+
+    pub fn phase(&self) -> pb::Startup {
+        *self.startup.borrow()
     }
 
     /// The session's model, effort and provider, as they change.
@@ -353,18 +367,28 @@ pub async fn channel(url: &str) -> anyhow::Result<Channel> {
 }
 
 async fn hold(url: &str, ask: pb::Acquire) -> anyhow::Result<(Call, Acquired)> {
-    let channel = channel(url).await?;
     let (tx, rx) = mpsc::channel(4);
     let ask = pb::FromPlayer {
         msg: Some(pb::from_player::Msg::Acquire(ask)),
     };
     tx.send(ask).await.expect("the receiver is here");
     let answer = async {
-        let mut rx = PlayersClient::new(channel)
-            .lease(ReceiverStream::new(rx))
-            .await
-            .map_err(refused)?
-            .into_inner();
+        let mut rx = if socket::is_web(url) {
+            socket::open(url, None, rx)
+                .await
+                .map_err(|e| match e.downcast::<tonic::Status>() {
+                    Ok(status) => refused(status),
+                    Err(e) => e,
+                })?
+        } else {
+            Inbound::Grpc(Box::new(
+                PlayersClient::new(channel(url).await?)
+                    .lease(ReceiverStream::new(rx))
+                    .await
+                    .map_err(refused)?
+                    .into_inner(),
+            ))
+        };
         match rx.message().await.map_err(refused)? {
             Some(pb::ToPlayer {
                 msg: Some(pb::to_player::Msg::Acquired(a)),
@@ -378,7 +402,7 @@ async fn hold(url: &str, ask: pb::Acquire) -> anyhow::Result<(Call, Acquired)> {
                 };
                 Ok((rx, acquired))
             }
-            Some(other) => anyhow::bail!("control answered {other:?}, not Acquired"),
+            Some(_) => anyhow::bail!("control did not answer with Acquired"),
             None => anyhow::bail!("control ended the call"),
         }
     };
@@ -426,7 +450,11 @@ async fn keep(
     tokens: watch::Sender<pb::Tokens>,
     settings: watch::Sender<Settings>,
     mut refreshes: mpsc::Receiver<bool>,
+    mut stages: watch::Receiver<pb::Startup>,
 ) {
+    let progress = |stage: pb::Startup| pb::FromPlayer {
+        msg: Some(pb::from_player::Msg::Startup(stage as i32)),
+    };
     loop {
         // the call, until it breaks
         loop {
@@ -434,13 +462,23 @@ async fn keep(
                 handoff = &mut released => {
                     // the stream ends: control gives the lease back and ends the call
                     let Call { tx, mut rx } = call;
+                    // Flush a failure before half-closing, even when both branches are ready.
+                    if stages.has_changed().unwrap_or(false) {
+                        let stage = *stages.borrow_and_update();
+                        let _ = tx.send(progress(stage)).await;
+                    }
                     if handoff == Ok(true) {
                         let msg = pb::from_player::Msg::Handoff(pb::Handoff {});
                         let _ = tx.send(pb::FromPlayer { msg: Some(msg) }).await;
                     }
+                    rx.finish();
                     drop(tx);
                     while let Ok(Some(_)) = rx.message().await {}
                     return;
+                }
+                Ok(()) = stages.changed() => {
+                    let stage = *stages.borrow_and_update();
+                    if call.tx.send(progress(stage)).await.is_err() { break; }
                 }
                 Some(rejected) = refreshes.recv() => {
                     let msg = pb::from_player::Msg::RefreshTokens(pb::RefreshTokens { rejected });
@@ -464,7 +502,7 @@ async fn keep(
                             Err(e) => warn!("control sent {e}"),
                         }
                     }
-                    Ok(Some(other)) => warn!("control sent {other:?}"),
+                    Ok(Some(_)) => warn!("unexpected control message on an active lease"),
                     Ok(None) | Err(_) => break,
                 },
             }
@@ -486,6 +524,7 @@ async fn keep(
                         *s = now;
                         changed
                     });
+                    stages.mark_changed();
                     break call;
                 }
                 Err(e) if e.is::<Refused>() => {

@@ -70,7 +70,7 @@ they're rows written into the session's log through chlive. See [Events](events.
 
 Every field is optional: `model` defaults to `claude-sonnet-5`, `effort` to `medium` (`null` for no
 thinking), `provider` to `anthropic`, `part` to `coder`, `source` to none. `resources` (cores, GiB,
-GiB) may be partial; what's left out is the default. `execution` selects a worker runtime, with optional `arch` and `labels`. Omit it for the built-in runner. `environment` pins a worker UUID. Native execution requires a personal pin, accepts no `resources` and optionally an absolute `execution.directory` instead of `source`. Responses include `worker` from the current lease and `recovering` while awaiting recovery.
+GiB) may be partial; what's left out is the default. `execution` selects a worker runtime, with optional `arch` and `labels`. Omit it for the built-in runner. `environment` pins a worker UUID. Native execution requires a personal pin, accepts no `resources` and optionally an absolute `execution.directory` instead of `source`. Responses include `worker` from the current lease and `recovering` while awaiting recovery. The optional `startup` field is an epoch-scoped, transient control diagnostic: `waiting`, `launching`, `acquiring`, `events`, `workspace`, `ready`, or a failure (`launch_failed`, `lease_failed`, `events_failed`, `workspace_failed`). Failures remain visible for up to an hour or until retry, stop, reassignment or control restart. Retry with `POST /sessions/{id}/start`, without resending a queued input.
 `context_limit` caps the working context in tokens (at least 32,000); by default the player uses
 the model's window. The same field on the model endpoint can cap or reset a running session.
 
@@ -124,6 +124,7 @@ the Unix epoch. `secrets` are names: the session's own and its owner's.
 | `GET /settings` | | `{"events": "conversation" \| "activity" \| "all", "machine"?: {"cpu", "memory", "disk"}}` |
 | `PUT /settings` | the whole settings | `machine` only where users have their own defaults. |
 | `GET /machines` | | `{"defaults", "limits", "per_user", "warm"}` |
+| `GET /connect` | WebSocket upgrade | Binary `ControlFrame` messages. The first carries a worker credential and Hello or a reserved player Acquire. Use the web origin, not `/api`, for this path. |
 | `GET /workers` or `/environments` | | `{"cluster": Machines \| null, "workers": [{"id", "name", "mine", "shared", "draining", "online", "busy", …}], "admin"}`. Capabilities and available capacity for connected workers only. |
 | `POST /workers/grants` | `{"proof"?: SHA256 hex, "shared"?: bool}` | Approve a pairing proof or obtain a private one-use `ticket` (10 minutes). Shared requires worker admin. |
 | `POST /workers/enroll` | `{"ticket", "name", "temporary"?: bool}` | Exchange the ticket once for `id`, `token`, `owner` and `shared`. Only the worker stream accepts this bearer. |

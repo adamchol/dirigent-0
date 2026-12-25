@@ -85,15 +85,15 @@ pub async fn fetch(api: &mut Api) -> anyhow::Result<(About, Vec<Host>)> {
 /// dirigent at `url`.
 pub fn render(cli: &str, url: &str, about: &About, hosts: &[Host]) -> String {
     let mut out = String::new();
-    row(&mut out, "cli", cli);
-    row(&mut out, "dirigent", url);
+    use crate::output::{clean, field, title};
+    let _ = writeln!(out, "{}", title("Dirigent"));
+    field(&mut out, "CLI", cli);
+    field(&mut out, "Server", url);
     let c = &about.control;
     let runner = c.runner.as_deref().unwrap_or("none");
-    row(
-        &mut out,
-        "control",
-        &format!("{}, started {}, runner {runner}", c.version, c.started),
-    );
+    field(&mut out, "Control", &c.version);
+    field(&mut out, "Started", &c.started);
+    field(&mut out, "Runner", runner);
     let system = match &about.players.system {
         None => "unknown".to_string(),
         Some(System {
@@ -110,25 +110,22 @@ pub fn render(cli: &str, url: &str, about: &About, hosts: &[Host]) -> String {
             t
         }
     };
-    row(
+    field(&mut out, "Player VM", &about.players.vm);
+    field(&mut out, "System", &system);
+    field(
         &mut out,
-        "players",
-        &format!("VM {}, system {system}", about.players.vm),
-    );
-    row(
-        &mut out,
-        "postgres",
+        "Postgres",
         about.postgres.as_deref().unwrap_or("unknown"),
     );
-    row(
+    field(
         &mut out,
-        "clickhouse",
+        "ClickHouse",
         about.clickhouse.as_deref().unwrap_or("unknown"),
     );
     match &about.pods {
-        None => row(&mut out, "pods", "none (not in Kubernetes)"),
+        None => field(&mut out, "Pods", "None (not in Kubernetes)"),
         Some(pods) => {
-            row(&mut out, "pods", "");
+            let _ = writeln!(out, "\n{}", title("Pods"));
             // columns as wide as their widest
             let wc = pods.iter().map(|p| p.component.len()).max().unwrap_or(0);
             let wn = pods.iter().map(|p| p.name.len()).max().unwrap_or(0);
@@ -146,38 +143,35 @@ pub fn render(cli: &str, url: &str, about: &About, hosts: &[Host]) -> String {
                 let _ = writeln!(
                     out,
                     "  {:<wc$}  {:<wn$}  {:<18}  {}",
-                    p.component,
-                    p.name,
-                    format!("{health}{restarts}"),
-                    p.images.join(" ")
+                    clean(&p.component),
+                    clean(&p.name),
+                    clean(&format!("{health}{restarts}")),
+                    clean(&p.images.join(" "))
                 );
             }
         }
     }
     if hosts.is_empty() {
-        row(&mut out, "workers", "none connected");
+        field(&mut out, "Workers", "None connected");
     } else {
-        row(&mut out, "workers", "");
+        let _ = writeln!(out, "\n{}", title("Connected workers"));
         for h in hosts {
             let _ = writeln!(
                 out,
-                "  {:<14} {}, {} {}, {}/{} sessions",
-                h.name, h.version, h.os, h.arch, h.started, h.slots
+                "  {:<14} {} · {} {} · {}/{} busy",
+                clean(&h.name),
+                clean(&h.version),
+                clean(&h.os),
+                clean(&h.arch),
+                h.started,
+                h.slots
             );
         }
     }
     for e in &about.errors {
-        let _ = writeln!(out, "couldn't read {e}");
+        field(&mut out, "Unavailable", e);
     }
     out
-}
-
-/// A line: what, and its text after, aligned (none: a heading for the lines under it).
-fn row(out: &mut String, what: &str, text: &str) {
-    let _ = match text {
-        "" => writeln!(out, "{what}"),
-        _ => writeln!(out, "{what:<11} {text}"),
-    };
 }
 
 #[cfg(test)]
@@ -218,18 +212,24 @@ mod tests {
         assert_eq!(
             render("0.1.12+abc1234", "https://d.example.com", &about, &hosts),
             "\
-cli         0.1.12+abc1234
-dirigent    https://d.example.com
-control     0.1.12+abc1234, started 2026-11-15T12:00:00Z, runner kube:dirigent/dirigent
-players     VM 0.1.12+abc1234, system ready /nix/store/x
-postgres    17.2
-clickhouse  unknown
-pods
+Dirigent
+  CLI          0.1.12+abc1234
+  Server       https://d.example.com
+  Control      0.1.12+abc1234
+  Started      2026-11-15T12:00:00Z
+  Runner       kube:dirigent/dirigent
+  Player VM    0.1.12+abc1234
+  System       ready /nix/store/x
+  Postgres     17.2
+  ClickHouse   unknown
+
+Pods
   chlive  dirigent-chlive-0  ready               chlive:sha-1
   web     dirigent-web-1     pending, 2 restarts  web:0.1.12
-workers
-  macbook        0.1.12+abc1234, macOS 15.2 aarch64, 1/2 sessions
-couldn't read ClickHouse: no answer in 5 seconds
+
+Connected workers
+  macbook        0.1.12+abc1234 · macOS 15.2 aarch64 · 1/2 busy
+  Unavailable  ClickHouse: no answer in 5 seconds
 "
         );
     }
@@ -245,12 +245,12 @@ couldn't read ClickHouse: no answer in 5 seconds
         }))
         .unwrap();
         let out = render("dev", "http://localhost:3000", &about, &[]);
-        assert!(out.contains("runner none\n"), "{out}");
-        assert!(out.contains("system the image's own\n"), "{out}");
+        assert!(out.contains("Runner       none\n"), "{out}");
+        assert!(out.contains("System       the image's own\n"), "{out}");
         assert!(
-            out.contains("pods        none (not in Kubernetes)\n"),
+            out.contains("Pods         None (not in Kubernetes)\n"),
             "{out}"
         );
-        assert!(out.contains("workers     none connected\n"), "{out}");
+        assert!(out.contains("Workers      None connected\n"), "{out}");
     }
 }

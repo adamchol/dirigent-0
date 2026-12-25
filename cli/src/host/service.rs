@@ -172,8 +172,7 @@ pub async fn uid() -> anyhow::Result<String> {
 pub async fn not_root(what: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         uid().await? != "0",
-        "{what} as the user whose sessions it runs, not as root (no sudo): the host and its \
-         players are yours, signed in with your `dirigent login`"
+        "Run as your regular user to {what}, not as root or with sudo."
     );
     Ok(())
 }
@@ -220,20 +219,17 @@ pub async fn install() -> anyhow::Result<()> {
             command("systemctl", &["--user", "enable", "--now", UNIT]).await?;
         }
     }
-    println!("Installed {}", file.display());
+    println!("Started worker service · {}", file.display());
     match os {
         Os::Macos => {
-            println!("Its log: {}", log()?.display());
-            println!(
-                "It runs while you're logged in (a locked screen doesn't stop it); after a \
-                 restart, once you log in again: turn on automatic login to have it back by itself"
-            );
+            println!("  Log          {}", log()?.display());
+            println!("  Starts       At login, including while the screen is locked");
         }
         Os::Linux => {
-            println!("Its log: journalctl --user -u {UNIT}");
+            println!("  Log          journalctl --user -u {UNIT}");
             // from boot, and after you log out
             match command("loginctl", &["enable-linger"]).await {
-                Ok(()) => println!("It runs from boot (lingering is on for you)"),
+                Ok(()) => println!("  Starts       At boot (lingering enabled)"),
                 Err(e) => println!(
                     "It runs while you're logged in; to have it from boot, turn on lingering \
                      (`sudo loginctl enable-linger $USER`): {e:#}"
@@ -263,7 +259,7 @@ pub async fn uninstall() -> anyhow::Result<()> {
     let os = os()?;
     let file = file(os)?;
     if !file.exists() {
-        println!("Not installed ({} isn't there)", file.display());
+        println!("No CLI-installed worker service. Manage Home Manager, NixOS or Homebrew services with their installer.");
         return Ok(());
     }
     if let Err(e) = stop(os, &file).await {

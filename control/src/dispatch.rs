@@ -9,6 +9,7 @@ pub struct Placement {
     pub execution: Option<Execution>,
     pub active: bool,
     pub resume: bool,
+    pub epoch: i64,
 }
 
 pub async fn validate(
@@ -126,14 +127,21 @@ pub async fn start(
     let host = w.host.as_ref().unwrap();
     let player = Uuid::new_v4().to_string();
     let subject = player_subject(&player);
+    // A native process has no VM boot or image pull to wait for.
+    let startup = if e.runtime == Runtime::Native {
+        c.startup.min(Duration::from_secs(30))
+    } else {
+        c.startup
+    };
     let epoch = match c
         .store
-        .reserve(id, &subject, &format!("worker:{}", w.id), c.startup)
+        .reserve(id, &subject, &format!("worker:{}", w.id), startup)
         .await?
     {
         Reserve::Reserved(epoch) => epoch,
         other => return Ok(other.into()),
     };
+    c.progress.launch(id, epoch, w.id, &player);
     let mut request = pb::Start {
         session: id.to_string(),
         player,
@@ -154,7 +162,8 @@ pub async fn start(
     drop(guard);
     if let Err(err) = host.start(request).await {
         // Never drop a successor's lease or one already taken despite a lost ACK.
-        c.store
+        let canceled = c
+            .store
             .db()
             .await?
             .execute(
@@ -165,8 +174,12 @@ pub async fn start(
                 &[&id, &subject, &recovery],
             )
             .await?;
+        if canceled > 0 {
+            c.progress.record(id, epoch, pb::Startup::LaunchFailed);
+        }
         return Err(err);
     }
+    c.progress.acknowledge(id, epoch);
     Ok(Started::Player(epoch))
 }
 
@@ -199,6 +212,14 @@ async fn retry(c: &Control) -> anyhow::Result<()> {
         let guard = c.hosts.admission.lock().await;
         if let Some(p) = c.store.placement(id).await? {
             if p.resume && !p.active {
+                // A never-acquired reservation is a startup failure, not a lost running player.
+                if c.progress.pending(id, p.epoch) {
+                    stop(c, id).await?;
+                    c.progress.cancel(id, &c.hosts);
+                    c.progress.record(id, p.epoch, pb::Startup::LeaseFailed);
+                    warn!(%id, epoch=p.epoch, "worker player never acquired its lease");
+                    continue;
+                }
                 match start(c, id, p, guard, true).await {
                     Ok(Started::Player(_)) => info!(%id,"resuming worker session"),
                     Err(e) => warn!(%id,"resuming worker session: {e:#}"),
@@ -216,7 +237,7 @@ pub async fn recover(c: &Control) {
     loop {
         let result = tokio::select! {
             _ = interval.tick() => retry(c).await,
-            _ = renew.tick() => workers::renew(c).await,
+            _ = renew.tick() => { c.progress.prune(); workers::renew(c).await },
         };
         if let Err(e) = result {
             warn!("reconciling workers: {e:#}");

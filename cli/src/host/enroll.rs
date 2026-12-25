@@ -1,6 +1,6 @@
 //! Bootstrap once with user approval, then authenticate only as this worker.
 use super::*;
-use crate::credentials;
+use crate::{credentials, output};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,7 @@ pub struct Overrides {
     /// Do not advertise or probe a container engine.
     #[arg(long, requires = "native")]
     no_container: bool,
+    /// Display name for a new worker (defaults to the hostname).
     #[arg(long)]
     name: Option<String>,
 }
@@ -69,6 +70,13 @@ struct Identity {
     shared: bool,
     policy: Overrides,
 }
+impl Identity {
+    fn scope(&self) -> anyhow::Result<String> {
+        let identity = serde_json::to_vec(&(&self.api, &self.owner, self.shared))?;
+        Ok(format!("{:x}", Sha256::digest(identity)))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Ticket {
     api: String,
@@ -87,13 +95,25 @@ pub fn path() -> anyhow::Result<PathBuf> {
 }
 
 /// Status identifies the registration, not another machine with the same hostname.
-pub fn local() -> anyhow::Result<Option<(String, String)>> {
+pub struct Local {
+    pub id: String,
+    pub name: String,
+    pub api: String,
+    pub scope: String,
+}
+
+pub fn local() -> anyhow::Result<Option<Local>> {
     let file = path()?;
     if !file.try_exists()? {
         return Ok(None);
     }
     let worker: Identity = serde_json::from_slice(&std::fs::read(file)?)?;
-    Ok(Some((worker.id, worker.name)))
+    Ok(Some(Local {
+        scope: worker.scope()?,
+        id: worker.id,
+        name: worker.name,
+        api: worker.api,
+    }))
 }
 
 fn private(file: &Path, v: &impl Serialize) -> anyhow::Result<()> {
@@ -119,28 +139,63 @@ pub async fn grant(mut api: Api, file: &Path, shared: bool) -> anyhow::Result<()
             api: api.creds.api,
             ticket: value["ticket"].as_str().context("missing ticket")?.into(),
         },
-    )
+    )?;
+    eprintln!(
+        "Enrollment file written to {} · one use · expires in 10 minutes",
+        file.display()
+    );
+    Ok(())
 }
 
-pub async fn list(mut api: Api) -> anyhow::Result<()> {
+pub async fn list(mut api: Api, json: bool) -> anyhow::Result<()> {
     let v: Value = api.get("/workers").await?;
-    for w in v["workers"].as_array().context("invalid workers")? {
-        println!(
-            "{}  {}  {}  {}",
-            w["id"].as_str().unwrap_or_default(),
-            w["name"].as_str().unwrap_or_default(),
-            if w["shared"] == true {
-                "shared"
-            } else {
-                "personal"
-            },
-            if w["online"] != true {
+    let workers = v["workers"].as_array().context("invalid workers")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(workers)?);
+        return Ok(());
+    }
+    if workers.is_empty() && output::interactive() {
+        println!("No workers yet. Run dirigent worker up on the machine you want to connect.");
+    }
+    for w in workers {
+        let id = w["id"].as_str().context("missing worker ID")?;
+        let name = output::clean(w["name"].as_str().context("missing worker name")?);
+        let shared = if w["shared"] == true {
+            "shared"
+        } else {
+            "personal"
+        };
+        let online = w["online"] == true;
+        let draining = w["draining"] == true;
+        if !output::interactive() {
+            let state = if !online {
                 "offline"
-            } else if w["draining"] == true {
+            } else if draining {
                 "draining"
             } else {
                 "online"
-            }
+            };
+            println!("{id}  {name}  {shared}  {state}");
+            continue;
+        }
+        let mut detail = shared.to_owned();
+        if w["temporary"] == true {
+            detail.push_str(" · temporary");
+        }
+        if online {
+            detail.push_str(&format!(
+                " · {} · {}/{} busy",
+                output::runtimes(w["native"] == true, w["container"] == true),
+                w["busy"],
+                w["slots"]
+            ));
+        }
+        println!(
+            "{}  {}  {}\n  {}",
+            output::state(Some(online), draining),
+            output::title(&name),
+            detail,
+            output::dim(id)
         );
     }
     Ok(())
@@ -152,7 +207,14 @@ pub async fn policy(mut api: Api, id: &str, draining: Option<bool>) -> anyhow::R
     match draining {
         Some(d) => api.put_empty(&path, &json!({"draining":d})).await,
         None => api.delete(&path).await,
-    }
+    }?;
+    let state = match draining {
+        Some(true) => "Draining · existing sessions will continue",
+        Some(false) => "Scheduling enabled",
+        None => "Registration revoked",
+    };
+    eprintln!("{state} · {id}");
+    Ok(())
 }
 
 fn prompt(message: &str) -> anyhow::Result<String> {
@@ -323,14 +385,7 @@ pub async fn up(http: reqwest::Client, request: Option<Up>) -> anyhow::Result<()
     );
     // A different installation or account must never adopt or delete a workspace
     // merely because it also has a session with this UUID.
-    config.scope = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            &identity.api,
-            &identity.owner,
-            identity.shared
-        ))?)
-    );
+    config.scope = identity.scope()?;
     if save {
         std::fs::create_dir_all(file.parent().context("worker credential directory")?)?;
         let tmp = file.with_extension(format!("{}.new", rand::random::<u64>()));

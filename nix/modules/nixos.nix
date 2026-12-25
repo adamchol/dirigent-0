@@ -11,6 +11,7 @@ let
   host = import ./host.nix { inherit lib pkgs self; };
 in
 {
+  imports = [ host.renamed ];
   options.services.dirigent-worker = host.options // {
     user = lib.mkOption {
       type = lib.types.str;

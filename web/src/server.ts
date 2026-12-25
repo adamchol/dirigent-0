@@ -1,5 +1,4 @@
-// The web UI's server: the app (index.html, which Bun bundles), and two proxies so the browser
-// talks to one origin: `/api` to control's HTTP API, `/live` to chlive's WebSocket; and its version, `/version`.
+// One origin: the bundled UI, `/api` and `/connect` to control, `/live` to chlive and `/version`.
 //
 // In development the app is Bun's dev server (hot reloading), which serves only requests made to
 // it by its own address (no DNS rebinding): it runs on a port of its own, and this server
@@ -19,6 +18,8 @@ interface Relay {
   origin?: string;
   upstream?: WebSocket;
   early: (string | Buffer)[];
+  queued: number;
+  control: boolean;
 }
 
 /** Bun's WebSocket client, which takes headers: the DOM's type (the app's, in tsconfig.json) doesn't say so. */
@@ -44,6 +45,12 @@ const server = Bun.serve<Relay>({
     "/api/*": api,
     "/version": () => Response.json({ version }),
     "/live": (req: Request, server: Bun.Server<Relay>) => relay(req, server, chlive),
+    "/connect": (req: Request, server: Bun.Server<Relay>) => {
+      const target = new URL("/connect", control);
+      target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+      if (req.headers.has("origin") || new URL(req.url).search) return new Response(null, { status: 403 });
+      return relay(req, server, target.href);
+    },
     // the dev server's hot reloading socket
     ...(app && { "/_bun/hmr": (req: Request, server: Bun.Server<Relay>) => relay(req, server, wsUrl(app.url), app.url.origin) }),
     "/*": app ? (req: Request) => forward(req, app.url) : index,
@@ -54,17 +61,31 @@ const server = Bun.serve<Relay>({
       upstream.binaryType = "arraybuffer";
       ws.data.upstream = upstream;
       upstream.onopen = () => {
+        if (ws.readyState !== 1) return upstream.close();
         for (const m of ws.data.early) upstream.send(m);
         ws.data.early = [];
       };
-      upstream.onmessage = (e) => ws.send(e.data);
+      upstream.onmessage = (e) => {
+        if (ws.send(e.data) === 0 && ws.data.control) ws.close(1011, "control relay overloaded");
+      };
+      if (ws.data.control) upstream.onerror = () => ws.close(1011, "control unavailable");
       // the far end's own codes (chlive's 4401: credentials refused) reach the client
       upstream.onclose = (e) => ws.close(sendable(e.code), e.reason);
     },
     message(ws, m) {
       const upstream = ws.data.upstream!;
+      if (ws.data.control) {
+        if (typeof m === "string") return ws.close(1003, "binary frames required");
+        const queued = upstream.readyState === WebSocket.OPEN ? upstream.bufferedAmount : ws.data.queued;
+        if (m.length > 4 * 1024 * 1024 || queued > 4 * 1024 * 1024 || ws.data.early.length >= 16) {
+          return ws.close(1009, "control relay limit");
+        }
+      }
       if (upstream.readyState === WebSocket.OPEN) upstream.send(m);
-      else ws.data.early.push(m);
+      else {
+        ws.data.queued += m.length;
+        ws.data.early.push(m);
+      }
     },
     close(ws, code, reason) {
       ws.data.upstream?.close(sendable(code), reason);
@@ -103,7 +124,8 @@ function pass(req: Request, to: URL, headers = new Headers(req.headers)): Promis
 
 /** Upgrade to a WebSocket passed on to `url` (with the request's query), as `origin`. */
 function relay(req: Request, server: Bun.Server<Relay>, url: string, origin?: string): Response | undefined {
-  const data: Relay = { url: url + new URL(req.url).search, origin, early: [] };
+  const { pathname, search } = new URL(req.url);
+  const data: Relay = { url: url + search, origin, early: [], queued: 0, control: pathname === "/connect" };
   return server.upgrade(req, { data }) ? undefined : new Response("a WebSocket only", { status: 426 });
 }
 

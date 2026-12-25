@@ -13,6 +13,7 @@ use serde::Serialize;
 use super::service::{self, Os, LABEL, UNIT};
 use super::Config;
 use crate::api::Api;
+use crate::output::{clean, dim, field, runtimes, state, title};
 
 /// The labels the host's launchd agent has, by what installed it.
 const AGENTS: [(&str, &str); 3] = [
@@ -30,6 +31,8 @@ const LOG_LINES: usize = 5;
 pub struct Status {
     pub services: Vec<Service>,
     pub connection: Connection,
+    pub id: Option<String>,
+    pub control: Option<String>,
     pub slots: u32,
     pub running: Vec<Running>,
     /// Sessions' directories with no player running in them.
@@ -68,6 +71,11 @@ pub struct Connection {
     pub name: String,
     /// Whether control has it connected (none: unknown, `error` says why).
     pub connected: Option<bool>,
+    pub draining: bool,
+    pub busy: Option<u32>,
+    pub runtimes: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub startup: Vec<(String, String)>,
     pub version: Option<String>,
     pub error: Option<String>,
 }
@@ -100,19 +108,37 @@ pub async fn status(http: reqwest::Client) -> anyhow::Result<Status> {
         .find_map(|s| s.env.get("DIRIGENT_WORKER_CONFIG").map(PathBuf::from))
         .map_or_else(super::config_path, Ok)?;
     let config = Config::load(&config_path)?;
-    let (id, name) = match super::enroll::local()? {
-        Some((id, name)) => (Some(id), name),
-        None => (None, super::name(&config).await),
+    let local = super::enroll::local()?;
+    let name = match &local {
+        Some(w) => w.name.clone(),
+        None => super::name(&config).await,
     };
-    let (connection, repos) = from_control(http, id.as_deref(), &name).await;
+    let control = config
+        .endpoints(local.as_ref().map_or("", |w| &w.api))
+        .ok()
+        .map(|e| e.control);
+    let mut slots = config.slots();
+    let (connection, repos) = from_control(http, local.as_ref(), &name, &mut slots).await;
+    let directories: std::collections::BTreeMap<_, _> = super::workspaces(&config.roots())
+        .into_iter()
+        .filter(|(_, path)| {
+            local
+                .as_ref()
+                .is_some_and(|w| super::runtime::in_scope(path, &w.scope))
+        })
+        .collect();
+    let id = local.map(|w| w.id);
     let ps = service::output("ps", &["-ax", "-o", "pid=,user=,etime=,args="])
         .await
         .unwrap_or_default();
     let mut running = players(&ps);
+    if id.is_some() {
+        running.retain(|r| directories.contains_key(&r.session));
+    }
     for r in &mut running {
         r.repo = repos.get(&r.session).cloned();
     }
-    let kept = super::workspaces(&config.roots())
+    let kept = directories
         .into_iter()
         .filter(|(id, _)| !running.iter().any(|r| &r.session == id))
         .map(|(id, dir)| Kept {
@@ -127,8 +153,10 @@ pub async fn status(http: reqwest::Client) -> anyhow::Result<Status> {
     };
     Ok(Status {
         services,
+        id,
+        control,
         connection,
-        slots: config.slots(),
+        slots,
         running,
         kept,
         log,
@@ -297,7 +325,11 @@ fn players(ps: &str) -> Vec<Running> {
             pid,
             user: user.into(),
             elapsed: elapsed.into(),
-            workdir: after("--workdir"),
+            workdir: line
+                .split_once("--workdir ")
+                .and_then(|(_, rest)| rest.split_once(" --state-dir "))
+                .map(|(path, _)| path.to_string())
+                .or_else(|| after("--workdir")),
             repo: None,
         });
     }
@@ -308,12 +340,17 @@ fn players(ps: &str) -> Vec<Running> {
 /// repositories.
 async fn from_control(
     http: reqwest::Client,
-    worker: Option<&str>,
+    worker: Option<&super::enroll::Local>,
     name: &str,
+    slots: &mut u32,
 ) -> (Connection, HashMap<String, String>) {
     let mut connection = Connection {
         name: name.into(),
         connected: None,
+        draining: false,
+        busy: None,
+        runtimes: None,
+        startup: vec![],
         version: None,
         error: None,
     };
@@ -324,17 +361,40 @@ async fn from_control(
             return (connection, HashMap::new());
         }
     };
-    match api.get::<serde_json::Value>("/environments").await {
+    if worker.is_some_and(|w| w.api != api.creds.api) {
+        connection.error = Some(
+            "Signed in to a different server. Sign in to the worker's server to check its status."
+                .into(),
+        );
+        return (connection, HashMap::new());
+    }
+    match api.get::<serde_json::Value>("/workers").await {
         Ok(env) => {
             let host = env["workers"].as_array().and_then(|hs| {
                 hs.iter().find(|h| {
-                    worker.map_or_else(|| h["name"] == name, |id| h["id"] == id)
-                        && h["mine"] == true
-                        && h["online"] == true
+                    worker.map_or_else(
+                        || h["name"] == name && h["online"] == true,
+                        |w| h["id"] == w.id,
+                    ) && h["mine"] == true
                 })
             });
-            connection.connected = Some(host.is_some());
-            connection.version = host.and_then(|h| h["version"].as_str().map(str::to_string));
+            if let Some(h) = host {
+                connection.connected = Some(h["online"] == true);
+                connection.draining = h["draining"] == true;
+                connection.busy = h["busy"].as_u64().map(|n| n as u32);
+                if h["online"] == true {
+                    if let Some(capacity) = h["slots"].as_u64() {
+                        *slots = capacity as u32;
+                    }
+                    connection.runtimes =
+                        Some(runtimes(h["native"] == true, h["container"] == true).into());
+                }
+                connection.version = h["version"].as_str().map(str::to_string);
+            } else if worker.is_some() {
+                connection.error=Some("Registration not visible. Check the signed-in account or whether this worker was revoked.".into());
+            } else {
+                connection.connected = Some(false);
+            }
         }
         Err(e) => connection.error = Some(format!("{e:#}")),
     }
@@ -343,6 +403,16 @@ async fn from_control(
             .iter()
             .filter_map(|s| {
                 let id = s["id"].as_str()?;
+                if worker.is_some_and(|w| s["worker"] == w.id || s["environment"] == w.id) {
+                    use dirigent_protocol::control::pb::Startup;
+                    if let Ok(phase) = serde_json::from_value::<Startup>(s["startup"].clone()) {
+                        if phase != Startup::Ready {
+                            connection
+                                .startup
+                                .push((id.into(), phase.description().into()));
+                        }
+                    }
+                }
                 let url = s["spec"]["source"]["git"]["url"].as_str()?;
                 Some((id.to_string(), repo(url)))
             })
@@ -419,32 +489,50 @@ fn plain(line: &str) -> String {
     out
 }
 
-/// `status` for reading.
-pub fn render(s: &Status) -> String {
+/// Keep the current state separate from historical service logs.
+pub fn render(s: &Status, verbose: bool) -> String {
     use std::fmt::Write;
-    let mut out = String::new();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let short = |p: &str| match (!home.is_empty()).then(|| p.strip_prefix(&home)).flatten() {
-        Some(rest) => format!("~{rest}"),
-        None => p.to_string(),
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let short = |p: &str| {
+        home.as_ref()
+            .and_then(|h| Path::new(p).strip_prefix(h).ok())
+            .map_or_else(|| p.to_owned(), |rest| format!("~/{}", rest.display()))
     };
-    let _ = writeln!(out, "Service");
-    let current: Vec<&Service> = s.services.iter().filter(|x| !x.old).collect();
-    if current.is_empty() {
-        let _ = writeln!(
-            out,
-            "  none installed: `dirigent worker up`, `brew services start dirigent`, or \
-             home-manager's services.dirigent-worker"
-        );
+    let c = &s.connection;
+    let mut out = format!("{}  {}", state(c.connected, c.draining), title(&c.name));
+    if let Some(version) = &c.version {
+        let _ = write!(out, "  {}", dim(version));
+    }
+    out.push_str("\n\n");
+    if let Some(id) = &s.id {
+        field(&mut out, "Worker ID", id);
+    }
+    if let Some(url) = &s.control {
+        let kind = if dirigent_player::control_socket::is_web(url) {
+            "WebSocket"
+        } else {
+            "Direct gRPC"
+        };
+        field(&mut out, "Control", &format!("{kind} · {url}"));
+    }
+    if let Some(runtime) = &c.runtimes {
+        field(&mut out, "Runtimes", runtime);
+    }
+    let busy = c.busy.map_or(s.running.len(), |n| n as usize);
+    field(&mut out, "Sessions", &format!("{busy} / {} busy", s.slots));
+    if c.draining {
+        field(&mut out, "Scheduling", "Paused until resumed");
     }
     for x in &s.services {
-        let mut line = format!("  {} {}", x.kind, x.name);
-        if let Some(by) = &x.by {
-            let _ = write!(line, " ({by})");
-        }
-        let _ = write!(
-            line,
-            ": {}",
+        let kind = match x.by.as_deref() {
+            Some("home-manager") => "Home Manager",
+            Some("dirigent worker up") => "CLI",
+            Some(by) => by,
+            None => &x.kind,
+        };
+        let mut line = format!(
+            "{} · {}",
+            kind,
             if x.state.is_empty() {
                 "unknown"
             } else {
@@ -452,86 +540,116 @@ pub fn render(s: &Status) -> String {
             }
         );
         if let Some(pid) = x.pid {
-            let _ = write!(line, ", pid {pid}");
+            let _ = write!(line, " · PID {pid}");
+        } else if let Some(exit) = x.last_exit.as_deref().filter(|e| *e != "0") {
+            let _ = write!(line, " · exit {exit}");
         }
         if let Some(user) = &x.user {
-            let _ = write!(line, ", as {user}");
+            let _ = write!(line, " · as {user}");
         }
-        if let Some(exit) = x
-            .last_exit
-            .as_deref()
-            .filter(|e| x.pid.is_none() && *e != "0")
-        {
-            let _ = write!(line, ", last exit {exit}");
-        }
-        let _ = writeln!(out, "{line}");
+        field(
+            &mut out,
+            if x.old { "Old daemon" } else { "Service" },
+            &line,
+        );
         if x.old {
-            let _ = writeln!(
-                out,
-                "    an earlier version's system daemon, outside your login session: remove it \
-                 (nix-darwin: drop services.dirigent-worker; else `sudo launchctl bootout \
-                 system/{}` and delete its file)",
-                x.name
+            field(
+                &mut out,
+                "Action",
+                &format!("Remove {} outside your login session", x.name),
             );
         }
-        if let Some(file) = &x.file {
-            let _ = writeln!(out, "    file {}", short(file));
-        }
-        if let Some(log) = &x.log {
-            let _ = writeln!(out, "    log  {}", short(log));
+        if verbose {
+            field(&mut out, "Unit", &format!("{} · {}", x.kind, x.name));
+            if let Some(file) = &x.file {
+                field(&mut out, "File", &short(file));
+            }
+            if let Some(log) = &x.log {
+                field(&mut out, "Log", &short(log));
+            }
         }
     }
-    let c = &s.connection;
-    let _ = writeln!(out, "Connection");
-    let _ = match (c.connected, &c.error) {
-        (Some(true), _) => writeln!(
-            out,
-            "  {}: connected{}",
-            c.name,
-            c.version
-                .as_deref()
-                .map_or(String::new(), |v| format!(", dirigent {v}"))
-        ),
-        (Some(false), _) => writeln!(out, "  {}: not connected", c.name),
-        (None, Some(e)) => writeln!(out, "  {}: couldn't ask control: {e}", c.name),
-        (None, None) => writeln!(out, "  {}: unknown", c.name),
-    };
-    let _ = writeln!(
-        out,
-        "Sessions running here: {} of {}",
-        s.running.len(),
-        s.slots
-    );
-    for r in &s.running {
-        let _ = writeln!(
-            out,
-            "  {}  {}  pid {}, {}, as {}{}",
-            r.session,
-            r.repo.as_deref().unwrap_or("-"),
-            r.pid,
-            r.elapsed,
-            r.user,
-            r.workdir
-                .as_deref()
-                .map_or(String::new(), |w| format!("  {}", short(w)))
+    for (id, detail) in &c.startup {
+        field(
+            &mut out,
+            "Startup",
+            &format!("{} · {detail}", id.get(..8).unwrap_or(id)),
         );
+        if verbose {
+            field(&mut out, "Session", id);
+        }
+    }
+    if let Some(e) = &c.error {
+        field(&mut out, "Status", e);
+    }
+    if c.connected != Some(true) {
+        if let Some(last) = s.log.last() {
+            let message = last
+                .split_once(" WARN ")
+                .or_else(|| last.split_once(" ERROR "))
+                .map_or(last.as_str(), |(_, m)| m);
+            let message = message
+                .split_once(" · retry in ")
+                .map_or(message, |(m, _)| m);
+            field(&mut out, "Last issue", &super::diagnose(message));
+        } else if s.services.iter().all(|x| x.old) && s.id.is_none() {
+            field(&mut out, "Start", "dirigent worker up");
+        }
+    }
+    if !s.running.is_empty() {
+        let _ = writeln!(out, "\n{}", title("Local processes"));
+        for r in &s.running {
+            let _ = writeln!(
+                out,
+                "  {}  {} · PID {} · {}",
+                clean(&r.session),
+                clean(&r.elapsed),
+                r.pid,
+                clean(&r.user)
+            );
+            if let Some(repo) = &r.repo {
+                field(&mut out, "Repository", repo);
+            }
+            if let Some(path) = &r.workdir {
+                let managed = Path::new(path).ends_with(Path::new(&r.session).join("workspace"));
+                if verbose || !managed {
+                    field(&mut out, "Directory", &short(path));
+                }
+            }
+        }
     }
     if !s.kept.is_empty() {
-        let _ = writeln!(out, "Workspaces kept (no player running)");
-        for k in &s.kept {
+        if verbose {
+            let _ = writeln!(out, "\n{}", title("Retained directories"));
+            for k in &s.kept {
+                let _ = writeln!(
+                    out,
+                    "  {}  {}",
+                    clean(&k.session),
+                    clean(k.repo.as_deref().unwrap_or(""))
+                );
+                field(&mut out, "Directory", &short(&k.dir));
+            }
+        } else {
+            let noun = if s.kept.len() == 1 {
+                "workspace"
+            } else {
+                "workspaces"
+            };
             let _ = writeln!(
                 out,
-                "  {}  {}  {}",
-                k.session,
-                k.repo.as_deref().unwrap_or("-"),
-                short(&k.dir)
+                "\n{}",
+                dim(&format!(
+                    "{} retained {noun} · --verbose for paths and logs",
+                    s.kept.len()
+                ))
             );
         }
     }
-    if !s.log.is_empty() {
-        let _ = writeln!(out, "Last warnings and errors in its log");
-        for l in &s.log {
-            let _ = writeln!(out, "  {l}");
+    if verbose && !s.log.is_empty() {
+        let _ = writeln!(out, "\n{}", title("Recent warnings and errors"));
+        for line in &s.log {
+            let _ = writeln!(out, "  {}", clean(line));
         }
     }
     out
@@ -608,7 +726,7 @@ mod tests {
     fn the_players_are_found_in_the_process_list() {
         let ps = "  4312 adam     01:02:03 /opt/homebrew/bin/dirigent worker run\n\
             \x20 5120 adam  1-02:00:01 /opt/homebrew/bin/dirigent __player --session 3f2a \
-            --player-id p1 --workdir /Users/adam/dirigent/3f2a/workspace --state-dir x\n\
+            --player-id p1 --workdir /Users/adam/Development Projects/3f2a/workspace --state-dir x\n\
             \x20 5200 adam     00:05 vim __player --session nope\n";
         assert_eq!(
             players(ps),
@@ -617,7 +735,7 @@ mod tests {
                 pid: 5120,
                 user: "adam".into(),
                 elapsed: "1-02:00:01".into(),
-                workdir: Some("/Users/adam/dirigent/3f2a/workspace".into()),
+                workdir: Some("/Users/adam/Development Projects/3f2a/workspace".into()),
                 repo: None,
             }]
         );
@@ -646,6 +764,8 @@ mod tests {
     #[test]
     fn status_reads_as_what_runs_where() {
         let s = Status {
+            id: Some("worker-id".into()),
+            control: Some("wss://example.test/connect".into()),
             services: vec![
                 Service {
                     kind: "launchd agent".into(),
@@ -670,7 +790,11 @@ mod tests {
             ],
             connection: Connection {
                 name: "macbook".into(),
+                startup: vec![],
                 connected: Some(true),
+                draining: false,
+                busy: Some(1),
+                runtimes: Some("Native".into()),
                 version: Some("0.1.12+abc".into()),
                 error: None,
             },
@@ -690,16 +814,28 @@ mod tests {
             }],
             log: vec!["2026  WARN connecting to control: refused".into()],
         };
-        let text = render(&s);
+        let summary = render(&s, false);
+        assert!(!summary.contains("WARN") && !summary.contains("/w/77de"));
+        assert!(summary.contains("WebSocket · wss://example.test/connect"));
+        let text = render(&s, true);
         for want in [
-            "  launchd agent dev.dirigent.host (dirigent worker up): running, pid 4312\n",
-            "  launchd daemon org.nixos.dirigent-worker: spawn scheduled, as adam, last exit 78: \
-             EX_CONFIG\n",
-            "    an earlier version's system daemon",
-            "  macbook: connected, dirigent 0.1.12+abc\n",
-            "Sessions running here: 1 of 2\n",
-            "  3f2a  github.com/a/b  pid 5120, 01:12:03, as adam  /w/3f2a/workspace\n",
-            "  77de  -  /w/77de\n",
+            "CLI · running · PID 4312",
+            "launchd agent · dev.dirigent.host",
+            "/x/dev.dirigent.host.plist",
+            "/x/dirigent-worker.log",
+            "launchd daemon · spawn scheduled · exit 78: EX_CONFIG · as adam",
+            "Remove org.nixos.dirigent-worker outside your login session",
+            "Online",
+            "macbook",
+            "0.1.12+abc",
+            "Native",
+            "worker-id",
+            "1 / 2 busy",
+            "3f2a  01:12:03 · PID 5120 · adam",
+            "github.com/a/b",
+            "/w/3f2a/workspace",
+            "77de",
+            "/w/77de",
             "  2026  WARN connecting to control: refused\n",
         ] {
             assert!(text.contains(want), "{want:?} in:\n{text}");

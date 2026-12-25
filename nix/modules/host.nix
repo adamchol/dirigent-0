@@ -16,6 +16,10 @@ let
     };
 in
 {
+  renamed =
+    lib.mkRenamedOptionModule
+      [ "services" "dirigent-worker" "players" ]
+      [ "services" "dirigent-worker" "controlGrpc" ];
   options = {
     enable = lib.mkEnableOption "dirigent worker: this machine runs players for your sessions placed on it";
     package = mkOption {
@@ -25,7 +29,7 @@ in
       description = "dirigent's CLI, which runs the host and its players.";
     };
     url = nullOr types.str // {
-      description = "dirigent's address, the web's: its API at /api, chlive at /live, and control's players' service at the address itself. By default, the signed-in API's.";
+      description = "dirigent's address, the web's: its API at /api, chlive at /live, and control at /connect. By default, the signed-in API's.";
     };
     api = nullOr types.str // {
       description = "Control's API, where it isn't at `url`.";
@@ -33,8 +37,8 @@ in
     chlive = nullOr types.str // {
       description = "chlive's WebSocket, where it isn't at `url`.";
     };
-    players = nullOr types.str // {
-      description = "Control's players' service (gRPC), where it isn't at `url` (e.g. on a tailnet).";
+    controlGrpc = nullOr types.str // {
+      description = "Optional direct gRPC origin for worker control and player leases, e.g. on a tailnet. Defaults to WebSocket at /connect.";
     };
     name = nullOr types.str // {
       description = "The host's name, how sessions are placed on it. By default, the machine's.";
@@ -103,7 +107,6 @@ in
           url
           api
           chlive
-          players
           name
           roots
           slots
@@ -119,6 +122,7 @@ in
           memory
           disk
           ;
+        control_grpc = cfg.controlGrpc;
         allow_all = cfg.allowAll;
         no_container = cfg.noContainer;
         enrollment_file = cfg.enrollmentFile;

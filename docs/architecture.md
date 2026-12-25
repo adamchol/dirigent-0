@@ -94,7 +94,10 @@ A runner starts and forgets players. control has one for the cluster, and one pe
   systems](operating/machines-and-systems.md).
 - **Local** (development): a child process per player, in a directory per session.
 - **Workers** (`control/src/workers.rs`, `hosts.rs`, `dispatch.rs`): each registered identity
-  opens an outbound `Host` stream. Control matches the session's runtime constraints and optional
+  opens an outbound `Host` stream. Workers and their players use binary protobuf over separate
+  `/connect` WebSockets by default, or direct gRPC when configured. Both feed the same control handlers.
+  Application heartbeats cross the web proxy; only an explicit stream finish gives a lease back.
+  Control matches the session's runtime constraints and optional
   worker pin to live capabilities, reserves the lease, and sends `Start`. The worker runs an OCI
   container or, with explicit personal permission, a native process. The player independently
   holds its lease and connects to chlive. Worker presence and available capacity are derived

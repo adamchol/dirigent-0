@@ -88,6 +88,13 @@ impl Host {
             .map_err(|_| anyhow::anyhow!("worker unavailable"))
     }
 
+    pub fn cancel_start(&self, session: Uuid, player: String) {
+        let _ = self.send(pb::to_host::Msg::CancelStart(pb::CancelStart {
+            session: session.to_string(),
+            player,
+        }));
+    }
+
     pub fn has_workspace(&self, id: Uuid) -> bool {
         self.workspaces.lock().unwrap().contains(&id.to_string())
     }

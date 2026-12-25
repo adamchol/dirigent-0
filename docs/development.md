@@ -36,6 +36,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test                      # unit tests (no services)
 dnvr e2e                        # control's and the player's end-to-end tests, against the running stack
+dnvr worker-faults              # loopback-only worker startup, Stop, retry and lease reconnect tests
 dnvr native-cutover             # disposable history, journal restart and idempotent retry on dev ClickHouse
 dnvr web-check                  # the web's types and tests
 nixfmt --check $(git ls-files "*.nix")
@@ -44,6 +45,12 @@ nix flake check                 # the chart (version, rendering), migrations rep
 
 The end-to-end tests are named `e2e_*` and run only with `DIRIGENT_E2E=1` (which `dnvr e2e` sets);
 they use the mock model. Nothing in the tests calls a real model.
+
+`dnvr worker-faults` starts isolated native workers with temporary managed directories against
+the declared-auth dev stack. TCP gates stall only the player's event or control connection or
+cut live streams. The observer uses the normal web origin. The scenarios check progress, timeout,
+Stop, retry without resending the original input, same-epoch reconnection and one proof-file write.
+They use real deadlines and run in parallel, not a virtual clock. CI runs them in the stack job.
 
 **Old logs.** `player/logs/<version>/` holds logs written by each release's player; every build runs
 the player's `old_logs` test over them, so later players keep loading every earlier release's
@@ -103,7 +110,7 @@ A release is a pull request from a `release/X.Y.Z` branch, and the tag `vX.Y.Z` 
 3. Turn the changelog's **Unreleased** into `## X.Y.Z (date)`, and bump `--version` in `docs/operating/installing.md`.
 4. Commit `chore: release X.Y.Z` on `release/X.Y.Z`, push it and open a pull request to master.
 5. Approve its `e2e` run (the `e2e` environment's reviewers; on the run's page): `kube` runs
-   kube-test on a test cluster and `stack` runs `dnvr e2e`, on GitHub's runners with the Nix builds on
+   kube-test on a test cluster and `stack` runs `dnvr e2e` and `dnvr worker-faults`, on GitHub's runners with the Nix builds on
    nixbuild.net. Each uploads what happened (`kube-runs`: kube-test's runs; `stack-logs`).
 6. Merge it once both pass. `release.yml` then tags the merge `vX.Y.Z`, and only when it is the
    commit both passed on (rebase the branch on master first if master moved). Tags aren't pushed by
