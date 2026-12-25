@@ -100,7 +100,7 @@ kubectl create namespace dirigent
 kubectl -n dirigent create secret generic clickhouse-admin \
   --from-literal=username=admin --from-literal=password=…
 
-helm upgrade --install dirigent oci://ghcr.io/adamchol/charts/dirigent --version 0.2.0 \
+helm upgrade --install dirigent oci://ghcr.io/adamchol/charts/dirigent --version 0.2.1 \
   -n dirigent -f my-values.yaml --timeout 20m --wait --wait-for-jobs
 ```
 
@@ -138,22 +138,12 @@ WebSocket) to chlive. Expose it with:
 - Anything else that reaches the Service: its annotations are `web.service.annotations`, e.g. for
   the Tailscale operator ([below](#on-a-tailnet)), or a port-forward.
 
-## Letting users' hosts in
+## Connecting workers
 
-Machines running [`dirigent worker up`](../guides/hosts.md) reach dirigent's API and chlive
-through the web (`/api`, `/live`), and need control's players' service too (gRPC, port 8091), which
-isn't exposed by default:
-
-- `hosts.expose: true` routes its two paths (`/dirigent.control.v1.Players/Lease` and `/Host`) at
-  the web's address: as rules on the HTTPRoute, or as a second Ingress (`dirigent-players`) on the
-  web's host, whose annotations (`hosts.ingress.annotations`) must make your controller speak gRPC
-  to it, e.g. `nginx.ingress.kubernetes.io/backend-protocol: GRPC`. Hosts then need only the web's
-  address.
-- Or reach the `dirigent-control` Service's `grpc` port privately, for instance on a tailnet
-  (below), and have hosts set `players` to that address.
-
-Callers of that service must sign in as a user (hosts) or hold a lease token control gave them
-(players), so exposing it doesn't let anyone take a session.
+[Workers](../guides/hosts.md) use the web address alone. Allow long-lived WebSocket upgrades
+on `/connect` (control) and `/live` (events), alongside the ordinary `/api` requests. Leave
+`hosts.expose` off. No HTTP/2 listener or additional route is needed. A worker authenticates
+with its machine credential and each player presents its own lease token. Private gRPC is optional.
 
 ### On a tailnet
 
@@ -175,14 +165,14 @@ web:
       tailscale.com/hostname: dirigent
 ```
 
-Workers on the tailnet enroll at the web's address and name control's in their `worker.toml`:
+Workers enroll at the web's address. Optionally select direct gRPC in `worker.toml` (`controlGrpc` in Nix) if control is also on the tailnet:
 
 ```sh
 dirigent login http://dirigent.<tailnet>.ts.net       # or the web's public address
 ```
 
 ```toml
-players = "http://dirigent-control.<tailnet>.ts.net:8091"
+control_grpc = "http://dirigent-control.<tailnet>.ts.net:8091"
 ```
 
 Plain `http://` is fine: tailnet traffic is encrypted. With tailnet ACLs, let users' machines reach
