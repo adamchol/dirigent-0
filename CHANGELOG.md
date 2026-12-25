@@ -2,6 +2,14 @@
 
 dirigent's releases: the chart and the images, both at the chart's version (`chart/dirigent/Chart.yaml`).
 
+## 0.2.1 (2026-12-25)
+
+### Workers
+- External workers and players now use binary WebSockets through the web's `/connect` by default. Keep `hosts.expose` off. Events still use `/live` independently. Direct gRPC is optional via `controlGrpc` in Nix or `control_grpc` in TOML; `players` still works as an alias. Upgrade web and control before switching workers and their runtime image. No re-enrollment required from 0.2.0.
+- Startup no longer waits indefinitely for the first event write or history. Stop interrupts startup even when the journal cannot be reached. The web and CLI report the failing stage over the control connection. Retry uses the input already in the log.
+- Worker status now shows connection, runtime, capacity and startup issues; `--verbose` adds service paths and logs. Worker listing supports JSON. Terminal reports and connection diagnostics are clearer.
+- Add `dnvr worker-faults` and run real-process fault scenarios in the release stack job.
+
 ## 0.2.0 (2026-12-22)
 
 ### Workers and execution environments
