@@ -1413,7 +1413,7 @@ async fn jwks(State(control): State<&'static Control>) -> Json<serde_json::Value
 async fn sweep(control: &'static Control) {
     tokio::spawn(dispatch::recover(control));
     let runner = control.runner.map_or("", |r| r.id());
-    let mut every = tokio::time::interval(Duration::from_secs(1));
+    let mut every = tokio::time::interval(dirigent_protocol::control::startup::SWEEP);
     loop {
         every.tick().await;
         let expired = match control.store.sweep(runner).await {

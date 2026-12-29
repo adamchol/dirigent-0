@@ -31,6 +31,8 @@ let
         ../../player
         ../../cli
         ../../control
+        # Cargo loads every member's manifest; simulation sources shouldn't rebuild images.
+        ../../simulation/Cargo.toml
       ]) ../../player/tests;
     };
     strictDeps = true;

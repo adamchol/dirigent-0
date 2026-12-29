@@ -43,7 +43,9 @@ use crate::session::chlive::ChliveSession;
 use crate::session::control::Lease;
 use crate::session::Session;
 use crate::tools::Registry;
-use dirigent_protocol::control::{pb::Startup, Part, Provider as ModelProvider, SessionSpec};
+use dirigent_protocol::control::{
+    pb::Startup, startup, Part, Provider as ModelProvider, SessionSpec,
+};
 use dirigent_protocol::Event;
 
 pub use crate::session::control::channel as control_channel;
@@ -333,7 +335,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let acquire = async {
         let acquire = Lease::acquire(&cli.control_url, &id, &player, epoch, lease_token);
         if cli.environment_name.is_some() {
-            tokio::time::timeout(Duration::from_secs(30), acquire)
+            tokio::time::timeout(startup::WORKER_ACQUIRE, acquire)
                 .await
                 .context(
                     "worker lease acquisition timed out after 30s; check the control connection",
@@ -526,12 +528,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     // Do not wait on the same failed dependency to report that startup failed.
     let phase = lease.phase();
-    if result.is_err() && phase != Startup::Ready {
-        lease.progress(if phase == Startup::Events {
-            Startup::EventsFailed
-        } else {
-            Startup::WorkspaceFailed
-        });
+    if let (Err(_), Some(failure)) = (&result, startup::player_failure(phase)) {
+        lease.progress(failure);
     }
     if let (Err(e), false) = (&result, failed_write || phase == Startup::Events) {
         let failed = Event::PlayerFailed {

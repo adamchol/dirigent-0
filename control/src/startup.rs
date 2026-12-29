@@ -1,13 +1,12 @@
 //! Ephemeral startup state. Track the exact reservation until the lease is taken,
 //! then only the latest phase. Never send raw player errors to viewers.
 use super::*;
+use dirigent_protocol::control::startup::{visible, Progress as SessionProgress};
 use pb::Startup;
 use std::time::Instant;
 
 struct Attempt {
-    epoch: i64,
-    phase: Startup,
-    pending: Option<(Uuid, String)>,
+    progress: SessionProgress<(Uuid, String)>,
     updated: Instant,
 }
 
@@ -19,9 +18,7 @@ impl Progress {
         self.0.lock().unwrap().insert(
             id,
             Attempt {
-                epoch,
-                phase: Startup::Launching,
-                pending: Some((worker, player.into())),
+                progress: SessionProgress::launch(epoch, (worker, player.into())),
                 updated: Instant::now(),
             },
         );
@@ -29,16 +26,13 @@ impl Progress {
 
     pub fn record(&self, id: Uuid, epoch: i64, phase: Startup) {
         let mut entries = self.0.lock().unwrap();
-        if entries.get(&id).is_none_or(|a| a.epoch <= epoch) {
-            entries.insert(
-                id,
-                Attempt {
-                    epoch,
-                    phase,
-                    pending: None,
-                    updated: Instant::now(),
-                },
-            );
+        let now = Instant::now();
+        let entry = entries.entry(id).or_insert_with(|| Attempt {
+            progress: SessionProgress::default(),
+            updated: now,
+        });
+        if entry.progress.record(epoch, phase) {
+            entry.updated = now;
         }
     }
 
@@ -47,7 +41,12 @@ impl Progress {
     }
 
     pub fn cancel(&self, id: Uuid, hosts: &Hosts) {
-        let reservation = self.0.lock().unwrap().remove(&id).and_then(|a| a.pending);
+        let reservation = self
+            .0
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .and_then(|a| a.progress.into_reservation());
         if let Some((worker, player)) = reservation {
             if let Some(host) = hosts.get(worker) {
                 host.cancel_start(id, player);
@@ -62,29 +61,23 @@ impl Progress {
             .retain(|_, a| a.updated.elapsed() < Duration::from_secs(3600));
     }
 
-    pub fn pending(&self, id: Uuid, epoch: i64) -> bool {
+    pub fn expired(&self, id: Uuid, epoch: i64) -> Option<Startup> {
         self.0
             .lock()
             .unwrap()
             .get(&id)
-            .is_some_and(|a| a.epoch == epoch && a.pending.is_some())
+            .and_then(|a| a.progress.expired(epoch))
     }
 
-    // The player can acquire the lease before its parent acknowledges spawn.
     pub fn acknowledge(&self, id: Uuid, epoch: i64) {
         if let Some(a) = self.0.lock().unwrap().get_mut(&id) {
-            if a.epoch == epoch && a.phase == Startup::Launching {
-                a.phase = Startup::Acquiring;
-            }
+            a.progress.acknowledge(epoch);
         }
     }
 
     pub fn acquired(&self, id: Uuid, epoch: i64) {
         let mut entries = self.0.lock().unwrap();
-        if entries
-            .get(&id)
-            .is_some_and(|a| a.epoch == epoch && a.pending.is_some())
-        {
+        if entries.get(&id).is_some_and(|a| a.progress.pending(epoch)) {
             entries.remove(&id);
         }
     }
@@ -114,20 +107,13 @@ impl Progress {
             let phase = Uuid::parse_str(&s.id)
                 .ok()
                 .and_then(|id| entries.get(&id))
-                .filter(|a| a.epoch == s.epoch)
-                .map(|a| a.phase);
-            s.startup = match &s.player {
-                None if s.recovering => Some(Startup::Waiting),
-                None => phase.filter(|p| p.failed()),
-                Some(p) if !p.attached && s.worker.is_some() => {
-                    Some(if phase == Some(Startup::Launching) {
-                        Startup::Launching
-                    } else {
-                        Startup::Acquiring
-                    })
-                }
-                Some(_) => phase,
-            };
+                .and_then(|a| a.progress.phase(s.epoch));
+            s.startup = visible(
+                phase,
+                s.player.as_ref().map(|p| p.attached),
+                s.worker.is_some(),
+                s.recovering,
+            );
         }
     }
 }
@@ -140,12 +126,15 @@ mod tests {
         let p = Progress::default();
         let id = Uuid::new_v4();
         p.launch(id, 2, Uuid::new_v4(), "player");
-        assert!(p.pending(id, 2));
+        assert_eq!(p.expired(id, 2), Some(Startup::LeaseFailed));
         p.acquired(id, 2);
         p.report(id, 2, Startup::Events);
         p.acknowledge(id, 2);
         p.report(id, 1, Startup::WorkspaceFailed);
-        assert!(!p.pending(id, 2));
-        assert_eq!(p.0.lock().unwrap()[&id].phase, Startup::Events);
+        assert_eq!(p.expired(id, 2), None);
+        assert_eq!(
+            p.0.lock().unwrap()[&id].progress.phase(2),
+            Some(Startup::Events)
+        );
     }
 }

@@ -413,6 +413,13 @@ in
         exec timeout 90 bun scripts/native-cutover.ts
       '';
     };
+    simulate = {
+      description = "Run deterministic worker startup scenarios without the stack (see --help)";
+      text = ''
+        cd "$DNVR_ROOT"
+        exec cargo run --locked -q -p dirigent-simulation -- "$@"
+      '';
+    };
     worker-faults = {
       description = "Exercise startup, stop and recovery through faulty worker connections on the local dev stack";
       runtimeInputs = [
