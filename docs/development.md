@@ -59,20 +59,27 @@ leave an interrupted turn, not a guarantee of exactly-once shell effects.
 dnvr simulate --seed 42
 dnvr simulate --scenario control-crash --runs 4  # before/after reserve, delivery and acquisition
 dnvr simulate --runs 10000 > /tmp/failure.json  # generated combinations, first failure only
+# On a failure, before fixing it:
+dnvr simulate --shrink /tmp/failure.json > /tmp/case.json
+dnvr simulate --replay /tmp/case.json
 dnvr simulate --scenario generated --seed 42 --trace /tmp/run.json
 dnvr simulate --replay /tmp/run.json
 ```
 
-The seed selects faults and orders simultaneous events. Replay loads the recorded fault
-plan, selects recorded actions from the enabled events
-and checks virtual time, epoch and visible startup at each step. On failure without `--trace`,
-the failing run's JSON goes to stdout; summaries and errors go to stderr.
+Full traces check every step, including ordering, time, placement and turn outcomes.
+`--shrink` first verifies the failure, then removes faults and tie breaks as long as the
+same check fails. The result is a seed-independent input case, not a snapshot of the bug.
+After verifying the fix, save the case with a descriptive name under `simulation/regressions/`.
+Both `cargo test` and the default `dnvr simulate` discover these cases. PRs run them and
+1,000 generated schedules on a hosted runner before the protected stack tests; a failing
+schedule and its reduced case are uploaded as `simulation-failure`.
 
 `dnvr worker-faults` starts isolated native workers with temporary managed directories against
 the declared-auth dev stack. TCP gates stall only the player's event or control connection or
 cut live streams. The observer uses the normal web origin. The scenarios check progress, timeout,
 Stop, retry without resending the original input, same-epoch reconnection and one proof-file write.
-They use real deadlines and run in parallel, not a virtual clock. CI runs them in the stack job.
+The lease and event stalls also compare observed phases, attachment, queued input, epoch change
+and turn counts with the simulator. They use real deadlines in parallel in the stack job.
 
 **Old logs.** `player/logs/<version>/` holds logs written by each release's player; every build runs
 the player's `old_logs` test over them, so later players keep loading every earlier release's

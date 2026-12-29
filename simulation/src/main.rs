@@ -1,5 +1,6 @@
 //! Offline simulations. A trace records the scheduling choices, not just the RNG seed.
 mod recovery;
+mod regression;
 mod scheduler;
 mod startup;
 
@@ -30,9 +31,12 @@ struct Args {
     /// Write one run's JSON trace, including on invariant failure.
     #[arg(long, requires = "scenario")]
     trace: Option<PathBuf>,
-    /// Follow the recorded choices, checking each transition against the trace.
+    /// Replay a strict trace or a seed-independent regression case.
     #[arg(long, conflicts_with_all = ["scenario", "seed", "trace"])]
     replay: Option<PathBuf>,
+    /// Minimize a failing trace and print the reproducing case as JSON.
+    #[arg(long, conflicts_with_all = ["scenario", "seed", "trace", "replay", "runs"])]
+    shrink: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -76,6 +80,14 @@ impl Trace {
     }
 
     fn run(&mut self, replay: Option<&[Step]>) -> anyhow::Result<()> {
+        self.drive(replay, None)
+    }
+
+    fn drive(
+        &mut self,
+        replay: Option<&[Step]>,
+        mut choices: Option<&mut Vec<(u64, Action)>>,
+    ) -> anyhow::Result<()> {
         let mut clock = Scheduler::new(self.seed);
         let mut world = match self.scenario {
             Scenario::Healthy | Scenario::Lease | Scenario::Events => {
@@ -88,9 +100,11 @@ impl Trace {
             let expected = replay
                 .map(|steps| steps.get(i).context("trace ended before completion"))
                 .transpose()?;
-            let action = clock
-                .next(expected.map(|s| (s.at_ms, &s.action)))
-                .with_context(|| format!("scheduling step {}", i + 1))?;
+            let action = match &mut choices {
+                Some(ties) => clock.planned(ties),
+                None => clock.next(expected.map(|s| (s.at_ms, &s.action))),
+            }
+            .with_context(|| format!("scheduling step {}", i + 1))?;
             let (result, (epoch, startup), complete) = match &mut world {
                 World::Startup(s) => {
                     let result = s
@@ -116,13 +130,6 @@ impl Trace {
                     World::Recovery(c) => Some(c.observe()),
                 },
             });
-            result.with_context(|| {
-                format!(
-                    "step {} at {} ms, epoch {epoch}: {action:?}",
-                    i + 1,
-                    clock.now()
-                )
-            })?;
             if let Some(expected) = expected {
                 ensure!(
                     self.steps[i] == *expected,
@@ -131,12 +138,18 @@ impl Trace {
                     self.steps[i]
                 );
             }
-            if complete {
+            if complete || result.is_err() {
                 ensure!(
                     replay.is_none_or(|steps| steps.len() == i + 1),
                     "extra steps after completion"
                 );
-                return Ok(());
+                return result.with_context(|| {
+                    regression::FailedStep(format!(
+                        "step {} at {} ms, epoch {epoch}: {action:?}",
+                        i + 1,
+                        clock.now()
+                    ))
+                });
             }
         }
         anyhow::bail!("progress: exceeded step budget")
@@ -145,28 +158,24 @@ impl Trace {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let replay: Option<Trace> = args
-        .replay
-        .map(|path| -> anyhow::Result<_> {
-            let trace: Trace = serde_json::from_slice(&fs::read(&path)?)?;
-            ensure!(
-                trace.version == VERSION,
-                "unsupported trace version {}",
-                trace.version
-            );
-            Ok(trace)
-        })
-        .transpose()?;
-    let scenario = replay
-        .as_ref()
-        .map(|t| t.scenario)
-        .or(args.scenario)
-        .or(args.runs.map(|_| Scenario::Generated));
-    let seed = replay
-        .as_ref()
-        .map(|t| t.seed)
-        .or(args.seed)
-        .unwrap_or_default();
+    if let Some(path) = args.shrink {
+        let trace: Trace = serde_json::from_slice(&fs::read(path)?)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&regression::shrink(&trace)?)?
+        );
+        return Ok(());
+    }
+    if let Some(path) = args.replay {
+        regression::replay(&path)?;
+        eprintln!("ok  replay {}", path.display());
+        return Ok(());
+    }
+    let scenario = args.scenario.or(args.runs.map(|_| Scenario::Generated));
+    if scenario.is_none() {
+        eprintln!("ok  {} regression cases", regression::corpus()?);
+    }
+    let seed = args.seed.unwrap_or_default();
     for &case in scenario
         .as_ref()
         .map_or_else(Scenario::value_variants, std::slice::from_ref)
@@ -177,14 +186,11 @@ fn main() -> anyhow::Result<()> {
         for offset in 0..runs {
             let seed = seed.wrapping_add(offset);
             let mut trace = Trace::new(case, seed);
-            if let Some(original) = &replay {
-                trace.faults.clone_from(&original.faults);
-            }
-            let result = trace.run(replay.as_ref().map(|t| t.steps.as_slice()));
+            let result = trace.run(None);
             if let Some(path) = &args.trace {
                 fs::write(path, serde_json::to_string_pretty(&trace)?)?;
             }
-            if result.is_err() && args.trace.is_none() && replay.is_none() {
+            if result.is_err() && args.trace.is_none() {
                 // stdout remains a replayable artifact; diagnostics go to stderr.
                 println!("{}", serde_json::to_string_pretty(&trace)?);
             }

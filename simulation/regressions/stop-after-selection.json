@@ -1,0 +1,6 @@
+{
+  "case_version": 1,
+  "scenario": "stop_race",
+  "faults": [[10, {"sleep": "laptop"}], [15000, {"stop": "main"}], [16000, {"wake": "laptop"}]],
+  "choices": [[15000, {"cluster": "reconcile"}]]
+}

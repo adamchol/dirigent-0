@@ -1,0 +1,5 @@
+{
+  "case_version": 1,
+  "scenario": "generated",
+  "faults": [[13, "lose_ack"], [21, {"sleep": "laptop"}], [15109, {"wake": "laptop"}]]
+}

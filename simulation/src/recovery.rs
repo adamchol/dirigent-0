@@ -558,6 +558,19 @@ impl Cluster {
     }
 
     fn check(&self, final_check: bool) -> anyhow::Result<()> {
+        if final_check {
+            // A reducer must not reproduce a progress violation by removing healing.
+            ensure!(
+                !self.down
+                    && self.directory == Directory::Present
+                    && self
+                        .nodes
+                        .iter()
+                        .all(|n| n.revoked || (!n.asleep && !n.draining))
+                    && self.nodes.iter().any(|n| !n.revoked),
+                "invalid plan: environment never healed"
+            );
+        }
         for w in WORKERS {
             ensure!(self.busy(w) <= 1, "S5: capacity exceeded on {w:?}");
             ensure!(

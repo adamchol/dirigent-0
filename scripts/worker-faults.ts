@@ -89,6 +89,31 @@ async function gate(target: URL) {
   };
 }
 
+// Compare only shared observables: the virtual clock doesn't predict wall time,
+// and an intermediate progress report may be coalesced by the live stream.
+async function model(dir: string, fault: "events" | "lease") {
+  const path = join(dir, "trace.json");
+  const result = Bun.spawnSync([join(process.cwd(), "target/debug/dirigent-simulation"),
+    "--scenario", fault, "--trace", path]);
+  assert.equal(result.exitCode, 0, result.stderr.toString());
+  type Step = { action: string | { report: string }; epoch: number; startup: string | null };
+  const { steps }: { steps: Step[] } = await Bun.file(path).json();
+  const first = steps.filter(s => s.epoch === 1);
+  const deadline = first.find(s => s.action === "open_timeout" || s.action === "acquire_timeout");
+  const idle = first.find(s => s.action === "heal");
+  assert(deadline && idle, "model never reached a retryable failure");
+  return {
+    phase: deadline.startup,
+    attached: first.some(s => s.action === "acquire"),
+    failure: idle.startup,
+    queued: first.some(s => s.action === "input") && !first.some(s => s.action === "turn_started"),
+    epochDelta: steps.at(-1)!.epoch - idle.epoch,
+    inputs: steps.filter(s => s.action === "input").length,
+    starts: steps.filter(s => s.action === "turn_started").length,
+    ends: steps.filter(s => s.action === "turn_ended").length,
+  };
+}
+
 type Fault = "events" | "stop" | "lease" | "cancel" | "reconnect";
 async function scenario(direct: boolean, fault: Fault) {
   const name = `${direct ? "grpc" : "ws"}-${fault}`;
@@ -157,6 +182,7 @@ async function scenario(direct: boolean, fault: Fault) {
         throw e;
       }
     });
+    let beforeRetry: { failure: SessionInfo["startup"]; queued: boolean } | undefined;
     const queued = () => timeline(rows).items.some(item => item.t === "user" && item.key === msg && item.queued);
     if (fault !== "reconnect") {
       await until(`${name} input committed`, queued);
@@ -174,6 +200,7 @@ async function scenario(direct: boolean, fault: Fault) {
       assert.equal(idle.recovering, false);
       assert.equal(idle.epoch, first.epoch);
       assert(queued()); assert.equal(count("turn_started"), 0);
+      beforeRetry = { failure: idle.startup, queued: queued() };
       live.heal(); control.heal();
       // Retry the same session without inserting a second message.
       await request(`${path}/start`, "POST");
@@ -184,6 +211,14 @@ async function scenario(direct: boolean, fault: Fault) {
     assert.equal(count("turn_started"), 1);
     assert.equal(count("tool_result"), 1);
     assert.equal(queued(), false);
+    if (fault === "events" || fault === "lease") {
+      assert.deepEqual({
+        phase: first.startup, attached: first.player?.attached, ...beforeRetry,
+        epochDelta: (await info()).epoch - first.epoch,
+        inputs: count("user_message"), starts: count("turn_started"), ends: count("turn_ended"),
+      }, await model(dir, fault), `${name}: live/model disagreement`);
+      console.log(`ok  ${name}: live startup and retry match simulation`);
+    }
     assert.equal(await readFile(join(dir,id,"workspace/proof.txt"),"utf8"), "once\n");
     await stop();
     passed = true;
