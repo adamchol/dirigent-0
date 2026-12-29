@@ -69,6 +69,15 @@ enum Command {
     },
     /// Sign out: the Google sign-in is revoked and forgotten.
     Logout,
+    /// Check API, worker control and event connectivity from this machine.
+    Doctor {
+        /// Probe a web origin without using saved credentials or worker overrides.
+        #[arg(long)]
+        url: Option<String>,
+        /// Print a machine-readable report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Who you are to the dirigent, and the accounts you've linked.
     Whoami,
     /// This CLI's version, and what the dirigent you're signed in to runs: control, the
@@ -381,6 +390,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             credentials::remove(&path)?;
             println!("Signed out");
+        }
+        Command::Doctor { url, json } => {
+            if !host::doctor::run(url, json).await? {
+                std::process::exit(1);
+            }
         }
         Command::Whoami => {
             let mut api = Api::signed_in(http)?;

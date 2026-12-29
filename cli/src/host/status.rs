@@ -102,11 +102,7 @@ pub struct Kept {
 pub async fn status(http: reqwest::Client) -> anyhow::Result<Status> {
     let os = service::os()?;
     let services = services(os).await;
-    // the config the running service reads (NixOS's is in /etc), else the CLI's
-    let config_path = services
-        .iter()
-        .find_map(|s| s.env.get("DIRIGENT_WORKER_CONFIG").map(PathBuf::from))
-        .map_or_else(super::config_path, Ok)?;
+    let config_path = service_config(&services)?;
     let config = Config::load(&config_path)?;
     let local = super::enroll::local()?;
     let name = match &local {
@@ -163,9 +159,17 @@ pub async fn status(http: reqwest::Client) -> anyhow::Result<Status> {
     })
 }
 
+/// The running service's config (NixOS's is in /etc), else the CLI's.
+pub(super) fn service_config(services: &[Service]) -> anyhow::Result<PathBuf> {
+    services
+        .iter()
+        .find_map(|s| s.env.get("DIRIGENT_WORKER_CONFIG").map(PathBuf::from))
+        .map_or_else(super::config_path, Ok)
+}
+
 /// The host's services here: launchd's agents in your session (and old daemons), or systemd's
 /// user and system units.
-async fn services(os: Os) -> Vec<Service> {
+pub(super) async fn services(os: Os) -> Vec<Service> {
     let mut found = vec![];
     match os {
         Os::Macos => {

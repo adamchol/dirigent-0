@@ -26,6 +26,14 @@ workspaces, imports other agents' sessions, and runs your machines as hosts.
 | `dirigent version` | This CLI's version and what the dirigent runs: control (version, start, runner), the players' VM image and system, Postgres, ClickHouse, the install's pods in Kubernetes, and your connected hosts. `--json` for bug reports. (`dirigent --version`: the CLI's alone.) |
 | `dirigent logout` | Sign out: revokes the Google refresh token and deletes the credentials. |
 
+### Diagnostics
+
+`dirigent doctor` checks the configured API, worker control (WebSocket or direct gRPC) and event routes from this machine. It uses the worker configuration and registration when present, otherwise the signed-in server. It checks configured runtimes and, when signed in, the account and registered worker's online status. It never enrolls a worker, opens a session or writes an event.
+
+`dirigent doctor --url https://dirigent.example.com` checks only that web origin, ignoring local settings and credentials. Control checks expect a protocol refusal without a worker credential. Events authenticate only on the signed-in API's own `/live`; other routes are checked without a token. Success doesn't prove that a player can write events from inside a container.
+
+Each probe has an eight-second deadline. Add `--json` for a report with `ok`, `version` and `checks`. A failed check exits with status 1.
+
 ### Accounts
 
 | Command | |
