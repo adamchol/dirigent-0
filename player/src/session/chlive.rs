@@ -172,10 +172,10 @@ async fn write(client: LiveClient, mut queue: mpsc::UnboundedReceiver<Write>) {
                         .await
                     {
                         Ok(_) => return Ok(()),
-                        Err(e) if matches!(e.code.as_str(), "DISCONNECTED" | "WRITE_FAILED") => {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        }
-                        Err(e) => return Err(e.code),
+                        Err(e) => match dirigent_protocol::rows::retry_insert(&e.code) {
+                            Some(delay) => tokio::time::sleep(delay).await,
+                            None => return Err(e.code),
+                        },
                     }
                 }
             };

@@ -414,7 +414,7 @@ in
       '';
     };
     simulate = {
-      description = "Run deterministic worker startup scenarios without the stack (see --help)";
+      description = "Simulate worker startup and recovery without the stack (see --help)";
       text = ''
         cd "$DNVR_ROOT"
         exec cargo run --locked -q -p dirigent-simulation -- "$@"
