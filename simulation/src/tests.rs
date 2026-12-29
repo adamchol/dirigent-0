@@ -14,6 +14,7 @@ fn same_seed_same_trace_and_replay_uses_actions_not_rng() {
         assert_eq!(first, serde_json::to_vec(&run(case, 42)).unwrap());
         let trace: Trace = serde_json::from_slice(&first).unwrap();
         let mut replay = Trace::new(case, 999);
+        replay.faults.clone_from(&trace.faults);
         replay.run(Some(&trace.steps)).unwrap();
         assert_eq!(replay.steps, trace.steps);
     }
@@ -132,6 +133,7 @@ fn replay_rejects_disabled_actions_wrong_times_and_incomplete_traces() {
         epoch: 1,
         action: Start,
         startup: None,
+        cluster: None,
     });
     reject(&steps);
 }

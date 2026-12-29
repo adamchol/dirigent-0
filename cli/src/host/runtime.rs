@@ -118,10 +118,14 @@ fn external(path: &Path, config: &Config, roots: &[PathBuf]) -> anyhow::Result<P
         );
     }
     anyhow::ensure!(
-        config.allow_all
-            || config.allow.iter().any(|a| expand(a)
-                .canonicalize()
-                .is_ok_and(|root| path.starts_with(root))),
+        dirigent_protocol::control::lease::directory_allowed(
+            &path,
+            config.allow_all,
+            config
+                .allow
+                .iter()
+                .filter_map(|a| expand(a).canonicalize().ok()),
+        ),
         "directory is not allowed by this worker"
     );
     std::fs::File::open(&path)?

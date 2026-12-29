@@ -2,6 +2,7 @@
 //! disconnected leases are recovered; release, stop and archive cancel that intent.
 use super::*;
 use crate::workers::Worker;
+use dirigent_protocol::control::lease::{compatible, Candidate};
 use dirigent_protocol::control::startup::{reservation, RECONCILE};
 
 pub struct Placement {
@@ -59,14 +60,6 @@ pub async fn validate(
     Ok(())
 }
 
-fn compatible(h: &pb::Hello, e: &Execution) -> bool {
-    (match e.runtime {
-        Runtime::Native => h.native && (e.directory.is_none() || h.directories),
-        Runtime::Container => h.container && e.directory.is_none(),
-    }) && e.arch.as_ref().is_none_or(|a| a == &h.arch)
-        && e.labels.iter().all(|l| h.labels.contains(l))
-}
-
 fn rank(
     w: &Worker,
     session: Uuid,
@@ -75,25 +68,20 @@ fn rank(
     r: Resources,
 ) -> Option<(bool, bool, bool, u32)> {
     let host = w.host.as_ref()?;
-    let h = &host.hello;
-    if w.draining
-        || w.busy >= h.slots
-        || pin.is_some_and(|id| id != w.id.to_string())
-        || !compatible(h, e)
-    {
-        return None;
+    Candidate {
+        hello: &host.hello,
+        mine: w.mine,
+        shared: w.shared,
+        draining: w.draining,
+        busy: w.busy,
+        free: w.free,
     }
-    match e.runtime {
-        Runtime::Native if pin.is_none() || !w.mine || w.shared => return None,
-        Runtime::Container if !r.fits(w.free) => return None,
-        _ => {}
-    }
-    Some((
+    .rank(
+        pin.map(|id| id == w.id.to_string()),
+        e,
+        r,
         host.has_workspace(session),
-        h.image_cached,
-        !w.shared,
-        h.slots - w.busy,
-    ))
+    )
 }
 
 pub async fn start(

@@ -10,6 +10,11 @@ use crate::Event;
 
 pub const EVENTS: &str = "session_events";
 
+/// Only retry an ambiguous insert with the same batch and idempotency key.
+pub fn retry_insert(code: &str) -> Option<std::time::Duration> {
+    matches!(code, "DISCONNECTED" | "WRITE_FAILED").then_some(std::time::Duration::from_millis(250))
+}
+
 /// A session's log without its streaming deltas or its workspace's files, in order (chlive
 /// dialect; `session` is the session id).
 pub const LOG_QUERY: &str = "select session_id, offset, partition, ts, id, author, kind, data \

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod lease;
 pub mod startup;
 
 /// The gRPC contract (generated): the `Players` service, its client and server.

@@ -47,18 +47,24 @@ nix flake check                 # the chart (version, rendering), migrations rep
 The end-to-end tests are named `e2e_*` and run only with `DIRIGENT_E2E=1` (which `dnvr e2e` sets);
 they use the mock model. Nothing in the tests calls a real model.
 
-`dnvr simulate` runs `healthy`, `lease` and `events` on a virtual clock. One native player
-starts normally or stalls on **only** its control or journal link. The user submits one input;
-after a visible failure the link heals and the user retries without resubmitting. The simulator
-uses production startup policy and journal folding, not real sockets, databases or subprocesses.
+`dnvr simulate` runs offline on a virtual clock. `healthy`, `lease` and `events` exercise
+startup and Retry with one input. `worker-sleep`, `control-crash`, `player-crash`, `lost-ack`,
+`stop-race`, `drain`, `revoke` and `placement` exercise recovery with two one-slot workers,
+a portable container session and a native session pinned to the laptop. The simulator uses
+production placement, lease, startup and retry decisions and journal folding. It models
+storage and processes; it doesn't run sockets, databases or tools. A crashed writer can
+leave an interrupted turn, not a guarantee of exactly-once shell effects.
 
 ```sh
 dnvr simulate --seed 42
-dnvr simulate --scenario events --seed 42 --trace /tmp/events.json
-dnvr simulate --replay /tmp/events.json
+dnvr simulate --scenario control-crash --runs 4  # before/after reserve, delivery and acquisition
+dnvr simulate --runs 10000 > /tmp/failure.json  # generated combinations, first failure only
+dnvr simulate --scenario generated --seed 42 --trace /tmp/run.json
+dnvr simulate --replay /tmp/run.json
 ```
 
-The seed orders simultaneous events. Replay selects recorded actions from the enabled events
+The seed selects faults and orders simultaneous events. Replay loads the recorded fault
+plan, selects recorded actions from the enabled events
 and checks virtual time, epoch and visible startup at each step. On failure without `--trace`,
 the failing run's JSON goes to stdout; summaries and errors go to stderr.
 

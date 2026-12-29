@@ -16,6 +16,15 @@ pub enum Scenario {
     Healthy,
     Lease,
     Events,
+    WorkerSleep,
+    ControlCrash,
+    PlayerCrash,
+    LostAck,
+    StopRace,
+    Drain,
+    Revoke,
+    Placement,
+    Generated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +48,7 @@ pub enum Action {
     Release,
     Heal,
     Watchdog,
+    Cluster(crate::recovery::Op),
 }
 
 use Action::*;
@@ -276,6 +286,7 @@ impl Session {
                 clock.after(HOP, Start);
             }
             Watchdog => anyhow::bail!("P1: no completion or visible startup failure within 42s"),
+            Cluster(_) => anyhow::bail!("unexpected cluster operation"),
         }
         // Retry only after the user can see the failure and the session is idle.
         if self.failure.is_none() && self.store.attached.is_none() {
@@ -300,6 +311,7 @@ impl Session {
             Scenario::Healthy => None,
             Scenario::Lease => Some(Startup::LeaseFailed),
             Scenario::Events => Some(Startup::EventsFailed),
+            _ => anyhow::bail!("not a startup scenario"),
         };
         if db.attached == Some(true) {
             ensure!(

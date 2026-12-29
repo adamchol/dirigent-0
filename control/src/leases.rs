@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use dirigent_protocol::control::lease::{self, Decision};
 use dirigent_protocol::control::{Holder, Resources, Role, SessionInfo, SessionSpec, Settings};
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio_postgres::{Client, NoTls, Row};
@@ -402,8 +403,9 @@ impl Store {
                 &[&session],
             )
             .await?;
-        let got = match holder {
-            Some(h) if h.get::<_, &str>(0) == subject => {
+        let current = holder.as_ref().map(|h| (h.get::<_, &str>(0), h.get(1)));
+        let got = match lease::acquire(current, subject, resume.is_some()) {
+            Decision::Resume => {
                 tx.execute(
                     "UPDATE dirigent.session_access SET expires_at = NULL \
                      WHERE session_id = $1 AND role = 'player'",
@@ -412,9 +414,9 @@ impl Store {
                 .await?;
                 Acquire::Acquired(epoch, spec, owner)
             }
-            _ if resume.is_some() => Acquire::Lost,
-            Some(h) if h.get::<_, bool>(1) => Acquire::Held,
-            _ => {
+            Decision::Lost => Acquire::Lost,
+            Decision::Held => Acquire::Held,
+            Decision::New => {
                 tx.execute(
                     "DELETE FROM dirigent.session_access WHERE session_id = $1 AND role = 'player'",
                     &[&session],
