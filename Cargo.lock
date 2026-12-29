@@ -947,6 +947,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dirigent-simulation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirigent-protocol",
+ "fastrand",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dirigent-sync"
 version = "0.1.0"
 dependencies = [

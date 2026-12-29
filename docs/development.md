@@ -35,6 +35,7 @@ The web is at <http://127.0.0.1:54340>, control at `127.0.0.1:54330` (HTTP) and 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test                      # unit tests (no services)
+dnvr simulate                   # deterministic startup scenarios (no services)
 dnvr e2e                        # control's and the player's end-to-end tests, against the running stack
 dnvr worker-faults              # loopback-only worker startup, Stop, retry and lease reconnect tests
 dnvr native-cutover             # disposable history, journal restart and idempotent retry on dev ClickHouse
@@ -45,6 +46,21 @@ nix flake check                 # the chart (version, rendering), migrations rep
 
 The end-to-end tests are named `e2e_*` and run only with `DIRIGENT_E2E=1` (which `dnvr e2e` sets);
 they use the mock model. Nothing in the tests calls a real model.
+
+`dnvr simulate` runs `healthy`, `lease` and `events` on a virtual clock. One native player
+starts normally or stalls on **only** its control or journal link. The user submits one input;
+after a visible failure the link heals and the user retries without resubmitting. The simulator
+uses production startup policy and journal folding, not real sockets, databases or subprocesses.
+
+```sh
+dnvr simulate --seed 42
+dnvr simulate --scenario events --seed 42 --trace /tmp/events.json
+dnvr simulate --replay /tmp/events.json
+```
+
+The seed orders simultaneous events. Replay selects recorded actions from the enabled events
+and checks virtual time, epoch and visible startup at each step. On failure without `--trace`,
+the failing run's JSON goes to stdout; summaries and errors go to stderr.
 
 `dnvr worker-faults` starts isolated native workers with temporary managed directories against
 the declared-auth dev stack. TCP gates stall only the player's event or control connection or

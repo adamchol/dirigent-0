@@ -1,0 +1,17 @@
+[package]
+name = "dirigent-simulation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "dirigent-simulation"
+path = "src/main.rs"
+
+[dependencies]
+dirigent-protocol = { path = "../protocol" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fastrand = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

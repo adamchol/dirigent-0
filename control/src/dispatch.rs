@@ -2,6 +2,7 @@
 //! disconnected leases are recovered; release, stop and archive cancel that intent.
 use super::*;
 use crate::workers::Worker;
+use dirigent_protocol::control::startup::{reservation, RECONCILE};
 
 pub struct Placement {
     pub owner: String,
@@ -127,12 +128,7 @@ pub async fn start(
     let host = w.host.as_ref().unwrap();
     let player = Uuid::new_v4().to_string();
     let subject = player_subject(&player);
-    // A native process has no VM boot or image pull to wait for.
-    let startup = if e.runtime == Runtime::Native {
-        c.startup.min(Duration::from_secs(30))
-    } else {
-        c.startup
-    };
+    let startup = reservation(e.runtime, c.startup);
     let epoch = match c
         .store
         .reserve(id, &subject, &format!("worker:{}", w.id), startup)
@@ -212,11 +208,10 @@ async fn retry(c: &Control) -> anyhow::Result<()> {
         let guard = c.hosts.admission.lock().await;
         if let Some(p) = c.store.placement(id).await? {
             if p.resume && !p.active {
-                // A never-acquired reservation is a startup failure, not a lost running player.
-                if c.progress.pending(id, p.epoch) {
+                if let Some(failure) = c.progress.expired(id, p.epoch) {
                     stop(c, id).await?;
                     c.progress.cancel(id, &c.hosts);
-                    c.progress.record(id, p.epoch, pb::Startup::LeaseFailed);
+                    c.progress.record(id, p.epoch, failure);
                     warn!(%id, epoch=p.epoch, "worker player never acquired its lease");
                     continue;
                 }
@@ -232,7 +227,7 @@ async fn retry(c: &Control) -> anyhow::Result<()> {
 }
 
 pub async fn recover(c: &Control) {
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let mut interval = tokio::time::interval(RECONCILE);
     let mut renew = tokio::time::interval(Duration::from_secs(60));
     loop {
         let result = tokio::select! {

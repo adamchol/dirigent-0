@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod startup;
+
 /// The gRPC contract (generated): the `Players` service, its client and server.
 pub mod pb {
     tonic::include_proto!("dirigent.control.v1");

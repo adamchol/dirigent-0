@@ -22,13 +22,13 @@ use tracing::{error, warn};
 
 use super::control::player_token;
 use super::Session;
-use dirigent_protocol::control::pb;
+use dirigent_protocol::control::{pb, startup::OPEN_EVENTS};
 use dirigent_protocol::rows::{EventRow, EVENTS, FILES_QUERY, LOG_QUERY};
 use dirigent_protocol::Event;
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long chlive may take to see the lease's grant (over CDC from Postgres).
-const GRANT_WAIT: Duration = Duration::from_secs(30);
+const GRANT_WAIT: Duration = OPEN_EVENTS;
 /// chlive's `max_insert_rows`.
 const MAX_ROWS: usize = 1000;
 
@@ -210,7 +210,7 @@ impl Session for ChliveSession {
                 .await
                 .context("subscribing to the session's log")
         };
-        let (rows, live) = tokio::time::timeout(GRANT_WAIT, opening).await.context(
+        let (rows, live) = tokio::time::timeout(OPEN_EVENTS, opening).await.context(
             "event service timed out after 30s; check /live, TLS and event permissions",
         )??;
         let mut events = Vec::with_capacity(rows.len());
