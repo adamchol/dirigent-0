@@ -17,7 +17,7 @@ const CALLER: &str = "dirigent-user";
 #[derive(Clone)]
 pub struct Api {
     pub http: reqwest::Client,
-    path: PathBuf,
+    path: Option<PathBuf>,
     pub creds: Credentials,
 }
 
@@ -26,7 +26,20 @@ impl Api {
         let path = credentials::path()?;
         let creds =
             credentials::load(&path)?.context("not signed in: dirigent login <dirigent's URL>")?;
-        Ok(Api { http, path, creds })
+        Ok(Api {
+            http,
+            path: Some(path),
+            creds,
+        })
+    }
+
+    /// Doctor can renew an ID token in memory, but never changes the login file.
+    pub fn read_only(http: reqwest::Client, creds: Credentials) -> Self {
+        Self {
+            http,
+            path: None,
+            creds,
+        }
     }
 
     async fn request(&mut self, method: Method, path: &str) -> anyhow::Result<RequestBuilder> {
@@ -56,7 +69,9 @@ impl Api {
                 .context("the Google sign-in expired (sign in again: dirigent login)")?;
             *id_token = google::refresh(&self.http, client_id, client_secret, refresh).await?;
             let token = id_token.clone();
-            credentials::save(&self.path, &self.creds)?;
+            if let Some(path) = &self.path {
+                credentials::save(path, &self.creds)?;
+            }
             return Ok(token);
         }
         Ok(id_token.clone())

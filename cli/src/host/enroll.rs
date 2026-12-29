@@ -46,7 +46,7 @@ pub struct Overrides {
     name: Option<String>,
 }
 impl Overrides {
-    fn apply(&self, c: &mut Config) {
+    pub(super) fn apply(&self, c: &mut Config) {
         c.native |= self.native;
         c.no_container |= self.no_container;
         c.allow_all |= self.allow_all;
@@ -100,6 +100,7 @@ pub struct Local {
     pub name: String,
     pub api: String,
     pub scope: String,
+    pub(super) policy: Overrides,
 }
 
 pub fn local() -> anyhow::Result<Option<Local>> {
@@ -110,6 +111,7 @@ pub fn local() -> anyhow::Result<Option<Local>> {
     let worker: Identity = serde_json::from_slice(&std::fs::read(file)?)?;
     Ok(Some(Local {
         scope: worker.scope()?,
+        policy: worker.policy,
         id: worker.id,
         name: worker.name,
         api: worker.api,

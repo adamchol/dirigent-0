@@ -1,5 +1,6 @@
 //! Outbound worker. Every player takes its own lease and connects directly to chlive.
 //! Only managed directories under the worker's roots may be removed by Forget.
+pub mod doctor;
 pub mod enroll;
 mod runtime;
 
