@@ -428,7 +428,7 @@ in
       ];
       text = ''
         cd "$DNVR_ROOT"
-        cargo build -q -p dirigent-cli -p dirigent-control -p dirigent-player || exit 1
+        cargo build -q -p dirigent-cli -p dirigent-control -p dirigent-player -p dirigent-simulation || exit 1
         export DIRIGENT_WEB_URL="$(dnvr-state get web.url)"
         export DIRIGENT_CONTROL_URL="$(dnvr-state get control.grpcUrl)"
         exec bun scripts/worker-faults.ts

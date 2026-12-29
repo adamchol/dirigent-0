@@ -43,6 +43,27 @@ impl<A: PartialEq> Scheduler<A> {
         });
     }
 
+    /// A compact regression only specifies essential tie breaks. Other events
+    /// run in queue order. Never inject an action from a (possibly edited) file.
+    pub fn planned(&mut self, choices: &mut Vec<(u64, A)>) -> anyhow::Result<A>
+    where
+        A: Copy,
+    {
+        let (&time, enabled) = self
+            .queue
+            .first_key_value()
+            .context("no events left before completion")?;
+        let index = if enabled.len() > 1 {
+            choices
+                .iter()
+                .position(|(t, a)| *t == time && enabled.contains(a))
+        } else {
+            None
+        };
+        let action = index.map_or(enabled[0], |i| choices.remove(i).1);
+        self.next(Some((time, &action)))
+    }
+
     /// Replay selects from enabled actions, never injecting events from the trace.
     pub fn next(&mut self, choice: Option<(u64, &A)>) -> anyhow::Result<A> {
         let mut first = self
